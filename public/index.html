@@ -179,7 +179,10 @@
   .toolbar .grow{ flex:1 1 200px; }
 
   /* ---- Table ---- */
-  .table-wrap{ overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); box-shadow:var(--shadow); -webkit-overflow-scrolling:touch; cursor:grab; }
+  /* contain + will-change: aísla el repintado del scroll horizontal al propio contenedor en vez de
+     a toda la página, para que deslizar tablas de miles de filas (Inventario, Cronograma) se sienta
+     fluido en celulares de gama media/baja, incluso en un gesto rápido de barrido. */
+  .table-wrap{ overflow-x:auto; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); box-shadow:var(--shadow); -webkit-overflow-scrolling:touch; cursor:grab; contain:content; will-change:scroll-position; }
   .table-wrap.dragging{ cursor:grabbing; user-select:none; }
   .table-wrap.dragging *{ user-select:none; }
   table{ width:100%; border-collapse:collapse; min-width:640px; font-size:13.3px; }
@@ -3419,6 +3422,8 @@ function render(){
   renderPdfViewer();
   renderCronoQuickModal();
   initFirmasEnPantalla();
+  initInvInfiniteScroll();
+  initCronoInfiniteScroll();
   if(focusInfo){
     const el = document.getElementById(focusInfo.id);
     if(el && (el.tagName==='INPUT' || el.tagName==='TEXTAREA')){
@@ -3609,7 +3614,53 @@ function setFiltro(key, val){
   // (que solo se muestra para Consulta Externa) queda oculto pero seguiría activo "a ciegas" y
   // ocultaría equipos sin que se note — se limpia para evitar esa confusión.
   if(key==='invServicio' && val!=='CONSULTA EXTERNA') filtros.invConsultorio='';
+  if(key.indexOf('inv')===0) invVisibleCount = INV_PAGE_SIZE; // nuevo filtro: vuelve a mostrar desde el inicio
   render();
+}
+// render() reconstruye TODO el HTML de la pantalla actual (hasta miles de filas en Inventario),
+// así que llamarlo en cada tecla de un buscador (oninput) bloquea el hilo principal lo suficiente
+// como para que, en celulares de gama media/baja, las letras se sientan "atrasadas" al escribir.
+// setFiltroTexto actualiza el filtro al instante (para no perder ninguna tecla) pero posterga el
+// render() costoso hasta que la persona deja de escribir por _DEBOUNCE_MS — así solo se reconstruye
+// la tabla una vez por pausa, no una vez por tecla.
+const _DEBOUNCE_MS = 220;
+let _filtroTextoTimer = null;
+function setFiltroTexto(key, val){
+  filtros[key]=val;
+  invVisibleCount = INV_PAGE_SIZE; // nueva búsqueda: vuelve a mostrar desde el inicio de la lista
+  clearTimeout(_filtroTextoTimer);
+  _filtroTextoTimer = setTimeout(render, _DEBOUNCE_MS);
+}
+
+// ---- Carga progresiva de filas en tablas largas (Inventario y Cronograma) ----
+// En vez de construir de una vez las filas de hasta 3358 equipos (lento de armar y de pintar,
+// sobre todo en celulares), se arma primero la lista completa de filas en memoria (como texto HTML,
+// barato de generar) y solo se insertan en el DOM las primeras N; un "centinela" al final de la
+// tabla usa IntersectionObserver para pedir más filas apenas se acerca el desplazamiento, antes de
+// llegar literalmente al final. INV_PAGE_SIZE/CRONO_PAGE_SIZE son cuántas filas se agregan por tanda.
+const INV_PAGE_SIZE = 120;
+let invVisibleCount = INV_PAGE_SIZE;
+const CRONO_PAGE_SIZE = 120;
+let cronoVisibleCount = CRONO_PAGE_SIZE;
+let _invInfiniteObserver = null;
+function initInvInfiniteScroll(){
+  const sentinel = document.getElementById('inv-infinite-sentinel');
+  if(_invInfiniteObserver){ _invInfiniteObserver.disconnect(); _invInfiniteObserver = null; }
+  if(!sentinel) return;
+  _invInfiniteObserver = new IntersectionObserver(entries=>{
+    if(entries.some(e=>e.isIntersecting)){ invVisibleCount += INV_PAGE_SIZE; render(); }
+  }, { rootMargin:'600px 0px' });
+  _invInfiniteObserver.observe(sentinel);
+}
+let _cronoInfiniteObserver = null;
+function initCronoInfiniteScroll(){
+  const sentinel = document.getElementById('crono-infinite-sentinel');
+  if(_cronoInfiniteObserver){ _cronoInfiniteObserver.disconnect(); _cronoInfiniteObserver = null; }
+  if(!sentinel) return;
+  _cronoInfiniteObserver = new IntersectionObserver(entries=>{
+    if(entries.some(e=>e.isIntersecting)){ cronoVisibleCount += CRONO_PAGE_SIZE; render(); }
+  }, { rootMargin:'600px 0px' });
+  _cronoInfiniteObserver.observe(sentinel);
 }
 
 // Año que se muestra en las columnas de meses del inventario (resaltan el mantenimiento
@@ -3707,15 +3758,23 @@ function renderInvList(){
   function bandaConsultorioHtml(grupo){
     return `<tr class="inv-banda kind-${grupo.kind}"><td colspan="30">${esc(grupo.label)}<span class="inv-banda-count">${grupo.items.length} equipo${grupo.items.length===1?'':'s'}</span></td></tr>`;
   }
-  const filasHtml = esConsultaExterna
-    ? agruparPorConsultorio(list).map(grupo => bandaConsultorioHtml(grupo) + grupo.items.map(filaInvHtml).join('')).join('')
-    : list.map(filaInvHtml).join('');
+  // Arma TODAS las filas en memoria (barato: solo texto) pero solo entrega al DOM las primeras
+  // invVisibleCount — ver "Carga progresiva..." más arriba. Las bandas de consultorio se calculan
+  // sobre la lista completa (para que el conteo "N equipos" de cada banda sea siempre el real),
+  // aunque el recorte visible parta un grupo a la mitad; el resto de ese grupo aparece sin repetir
+  // la banda al seguir cargando.
+  const filasArr = esConsultaExterna
+    ? agruparPorConsultorio(list).flatMap(grupo => [bandaConsultorioHtml(grupo), ...grupo.items.map(filaInvHtml)])
+    : list.map(filaInvHtml);
+  const hayMasFilas = invVisibleCount < filasArr.length;
+  const filasHtml = filasArr.slice(0, invVisibleCount).join('')
+    + (hayMasFilas ? `<tr id="inv-infinite-sentinel"><td colspan="30" style="text-align:center;padding:16px;color:var(--text-3);font-size:12.5px;">${icon('refresh',14)} Cargando más equipos…</td></tr>` : '');
 
   return `
   <div class="page-head"><h1>Inventario</h1><p>${filtradoServicio ? `Inventario de tus servicios y/o contratos asignados: ${baseEquipos.length} equipo(s) registrados.` : `Inventario global: ${state.equipos.length} equipo(s) registrados en total.${(usr && usr.rol==='biomedico_administrativo') ? ' Puedes editar únicamente los equipos de tus servicios asignados.' : ''}`}</p></div>
   <div class="toolbar">
     ${icon('filter',16)}
-    <input id="inv-search-input" class="grow" placeholder="Buscar por nombre, marca, activo fijo o serie…" value="${esc(filtros.invTexto)}" oninput="setFiltro('invTexto', this.value)"/>
+    <input id="inv-search-input" class="grow" placeholder="Buscar por nombre, marca, activo fijo o serie…" value="${esc(filtros.invTexto)}" oninput="setFiltroTexto('invTexto', this.value)"/>
     <select onchange="setFiltro('invEstado', this.value)">
       <option value="">Todos los estados</option>
       ${Object.entries(ESTADOS_EQUIPO).map(([k,v])=>`<option value="${k}" ${filtros.invEstado===k?'selected':''}>${v.label}</option>`).join('')}
@@ -3738,7 +3797,7 @@ function renderInvList(){
     <button class="btn" onclick="go('inv-import',{},'Importar Excel')">${icon('upload',15)}Importar Excel</button>
     <button class="btn btn-primary" onclick="go('inv-add',{},'Agregar equipo')">${icon('plus',15)}Agregar equipo</button>` : ''}
   </div>
-  <p style="font-size:12.5px;color:var(--text-3);margin:-6px 0 14px;">${list.length} de ${baseEquipos.length} equipo(s) mostrados${hayFiltros?' según los filtros aplicados':''}.</p>
+  <p style="font-size:12.5px;color:var(--text-3);margin:-6px 0 14px;">${list.length} de ${baseEquipos.length} equipo(s) cumplen los filtros${hayFiltros?' aplicados':''}${hayMasFilas?` · mostrando los primeros ${Math.min(invVisibleCount, list.length)} (se cargan más al desplazarte)`:''}.</p>
   ${list.length===0 ? emptyState('box','No hay equipos con estos filtros','Ajusta los filtros o agrega un nuevo equipo.') : `
   <div class="toolbar" style="margin-bottom:0;border-radius:var(--radius) var(--radius) 0 0;border-bottom:none;flex-wrap:wrap;">
     <span class="cell-muted" style="font-size:12px;">Mantenimiento preventivo programado en:</span>
@@ -3765,7 +3824,7 @@ function renderInvList(){
   </table></div>`}
   `;
 }
-function limpiarFiltrosInv(){ filtros.invTexto=''; filtros.invEstado=''; filtros.invServicio=''; filtros.invConsultorio=''; filtros.invRiesgo=''; filtros.invMes=''; render(); }
+function limpiarFiltrosInv(){ filtros.invTexto=''; filtros.invEstado=''; filtros.invServicio=''; filtros.invConsultorio=''; filtros.invRiesgo=''; filtros.invMes=''; invVisibleCount = INV_PAGE_SIZE; render(); }
 
 /* ---------------- Importar inventario desde Excel ---------------- */
 const IMPORT_HEADER_MAP = {
@@ -7006,7 +7065,7 @@ function submitEditarFechasMantenimiento(ev, id){
 /* ================= CRONOGRAMA ================= */
 let cronoFiltro = { year: new Date().getFullYear(), servicio:'' };
 function setCronoYear(delta){ cronoFiltro.year += delta; render(); }
-function setCronoServicio(v){ cronoFiltro.servicio = v; render(); }
+function setCronoServicio(v){ cronoFiltro.servicio = v; cronoVisibleCount = CRONO_PAGE_SIZE; render(); }
 
 function renderCronoMenu(){
   return `
@@ -7067,14 +7126,19 @@ function renderCronoView(tipo){
     </select>
     <span class="cell-muted" style="font-size:12px;margin-left:auto;">${equipos.length} equipo(s)</span>
   </div>
-  ${equipos.length===0 ? emptyState('grid','Sin equipos para mostrar', filtradoContrato?'No hay equipos asociados a tu contrato asignado.':filtradoServicio?'No hay equipos asociados a tus servicios o contratos asignados.':'Ajusta el filtro de servicio o agrega equipos al inventario.') : `
+  ${equipos.length===0 ? emptyState('grid','Sin equipos para mostrar', filtradoContrato?'No hay equipos asociados a tu contrato asignado.':filtradoServicio?'No hay equipos asociados a tus servicios o contratos asignados.':'Ajusta el filtro de servicio o agrega equipos al inventario.') : (()=>{
+  const hayMasCrono = cronoVisibleCount < equipos.length;
+  const filasCronoHtml = equipos.slice(0, cronoVisibleCount).map(eq=>`<tr>
+        <td style="position:sticky;left:0;background:var(--surface);"><b>${esc(eq.nombre)}</b><div class="cell-muted" style="font-size:11px;">${esc(eq.codigo)}</div></td>
+        ${MESES_LABEL.map((_,i)=>celda(eq,i)).join('')}
+      </tr>`).join('')
+    + (hayMasCrono ? `<tr id="crono-infinite-sentinel"><td colspan="${MESES_LABEL.length+1}" style="text-align:center;padding:16px;color:var(--text-3);font-size:12.5px;">${icon('refresh',14)} Cargando más equipos…</td></tr>` : '');
+  return `
+  ${hayMasCrono ? `<p style="font-size:12.5px;color:var(--text-3);margin:-6px 0 10px;">Mostrando los primeros ${cronoVisibleCount} de ${equipos.length} equipo(s) (se cargan más al desplazarte).</p>` : ''}
   <div class="table-wrap"><table class="crono-table">
     <thead><tr><th style="position:sticky;left:0;background:var(--surface);z-index:1;">Equipo</th>${MESES_LABEL.map(m=>`<th style="text-align:center;">${m}</th>`).join('')}</tr></thead>
     <tbody>
-      ${equipos.map(eq=>`<tr>
-        <td style="position:sticky;left:0;background:var(--surface);"><b>${esc(eq.nombre)}</b><div class="cell-muted" style="font-size:11px;">${esc(eq.codigo)}</div></td>
-        ${MESES_LABEL.map((_,i)=>celda(eq,i)).join('')}
-      </tr>`).join('')}
+      ${filasCronoHtml}
     </tbody>
   </table></div>
   <div class="chart-legend" style="margin-top:12px;">
@@ -7082,7 +7146,8 @@ function renderCronoView(tipo){
     <span><i style="background:var(--warning)"></i>Programado</span>
     <span><i style="background:var(--accent)"></i>En proceso</span>
     <span><i style="background:var(--critical)"></i>Vencido</span>
-  </div>`}
+  </div>`;
+  })()}
   `;
 }
 
