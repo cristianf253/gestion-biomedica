@@ -1242,6 +1242,7 @@ let filtroPrevServicio = ''; // servicio seleccionado en "Filtrar por servicio"
 let importState = null; // { fileName, rows:[{rowNum, action, issues, data, existingId}] }
 let modalConfig = null; // {title, body, confirmLabel, danger, onConfirm}
 let pdfViewerDoc = null; // {nombre, dataUrl}
+let pdfCanvasToken = 0; // se incrementa cada vez que se (re)dibuja el visor de PDF en <canvas> (iOS/iPadOS), para poder abortar un render en curso si el usuario cierra o cambia de documento
 let cronoQuickState = null; // {equipoId, year, mIdx, tipo} — modal de programación rápida desde el Cronograma
 let protocoloDraft = null; // {id, tipoEquipo, nombre, fuenteArchivo, items:[{id,texto}], extrayendo} — borrador del formulario de generar/editar protocolo
 let firmaMasivaSeleccion = new Set(); // ids de mantenimientos marcados en "Firmas pendientes" para firma masiva
@@ -2445,6 +2446,7 @@ async function openPdfViewer(equipoId, docId){
 }
 function closePdfViewer(){
   if(pdfViewerDoc && pdfViewerDoc.blobUrl){ try{ URL.revokeObjectURL(pdfViewerDoc.blobUrl); }catch(e){} }
+  pdfCanvasToken++; // aborta cualquier render en <canvas> en curso
   pdfViewerDoc = null; renderPdfViewer();
 }
 function openPdfInNewTab(){
@@ -2458,12 +2460,53 @@ function openPdfInNewTab(){
 function esIOSSafari(){
   // iPhone/iPad (iPadOS reporta platform "MacIntel" pero con soporte táctil). En estos navegadores,
   // el visor de PDF embebido en un <iframe> (sobre todo con blob: URLs) suele mostrar solo una parte
-  // del documento o no permitir desplazarse por todas las páginas; abrir en una pestaña nueva sí
-  // funciona porque usa el visor nativo completo de Safari.
+  // del documento o no permitir desplazarse por todas las páginas (limitación conocida de WebKit).
+  // Para estos dispositivos se dibuja el PDF página por página en <canvas> con pdf.js en vez de
+  // usar el <iframe>, lo que sí permite verlo completo (con scroll) dentro del mismo visor.
   try{
     const ua = navigator.userAgent || '';
     return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   }catch(e){ return false; }
+}
+// Dibuja, página por página, el documento `doc` ({dataUrl,...}) dentro del contenedor
+// #pdf-canvas-container usando pdf.js (ya cargado globalmente en la app — ver <script> de pdf.js
+// en el <head> — y usado también para extraer texto de hojas de vida y protocolos). `token` es el
+// valor de pdfCanvasToken vigente cuando se inició este render: si cambia (se cerró el visor o se
+// abrió otro documento) se aborta el trabajo en curso sin tocar el DOM.
+async function renderizarPdfEnCanvas(doc, token){
+  const contenedorInicial = document.getElementById('pdf-canvas-container');
+  if(!contenedorInicial || token !== pdfCanvasToken) return;
+  try{
+    if(!window.pdfjsLib) throw new Error('pdfjsLib no disponible');
+    const buf = await dataUrlToBlob(doc.dataUrl).arrayBuffer();
+    if(token !== pdfCanvasToken) return;
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    if(token !== pdfCanvasToken) return;
+    const contenedor = document.getElementById('pdf-canvas-container');
+    if(!contenedor) return;
+    contenedor.innerHTML = '';
+    for(let num=1; num<=pdf.numPages; num++){
+      const pagina = await pdf.getPage(num);
+      if(token !== pdfCanvasToken) return;
+      const cont = document.getElementById('pdf-canvas-container');
+      if(!cont) return;
+      const anchoDisponible = Math.max(280, cont.clientWidth - 16);
+      const viewportBase = pagina.getViewport({ scale: 1 });
+      const escala = anchoDisponible / viewportBase.width;
+      const viewport = pagina.getViewport({ scale: escala });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      canvas.style.cssText = 'display:block;width:100%;height:auto;margin:0 0 8px;box-shadow:0 1px 4px rgba(0,0,0,.25);background:#fff;';
+      cont.appendChild(canvas);
+      await pagina.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      if(token !== pdfCanvasToken) return;
+    }
+  }catch(e){
+    if(token !== pdfCanvasToken) return;
+    const contenedor = document.getElementById('pdf-canvas-container');
+    if(contenedor) contenedor.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;color:#fff;text-align:center;padding:20px;">${icon('alert',20)}<span>No se pudo mostrar el documento aquí. Usa "Abrir en pestaña nueva".</span></div>`;
+  }
 }
 function askRemoveDoc(equipoId, docId){
   const eq = byId(state.equipos, equipoId);
@@ -2479,12 +2522,15 @@ function renderPdfViewer(){
   const root = document.getElementById('pdf-viewer-root');
   if(!root) return;
   if(!pdfViewerDoc){ root.innerHTML=''; return; }
+  const listo = !pdfViewerDoc.cargando && !pdfViewerDoc.error && !!pdfViewerDoc.dataUrl;
+  const usarCanvas = listo && esIOSSafari();
+  const tokenActual = usarCanvas ? ++pdfCanvasToken : null;
   const cuerpo = pdfViewerDoc.cargando
     ? `<div class="pdf-frame" style="display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);">${icon('clock',20)}<span>Cargando documento…</span></div>`
     : pdfViewerDoc.error
       ? `<div class="pdf-frame" style="display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);text-align:center;padding:20px;">${icon('alert',20)}<span>No se pudo cargar el contenido de este documento.</span></div>`
-      : esIOSSafari()
-        ? `<div class="pdf-frame" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:var(--muted);text-align:center;padding:24px;">${icon('filePdf',28)}<span>En iPhone/iPad, Safari no puede mostrar el documento completo dentro de esta ventana.<br>Ábrelo en una pestaña nueva para verlo completo.</span><button class="btn btn-primary btn-sm" onclick="openPdfInNewTab()">${icon('external',13)}Abrir en pestaña nueva</button></div>`
+      : usarCanvas
+        ? `<div id="pdf-canvas-container" class="pdf-frame" style="overflow:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px;background:#525659;"><div style="display:flex;align-items:center;justify-content:center;gap:8px;color:#fff;padding:20px;">${icon('clock',20)}<span>Cargando documento…</span></div></div>`
         : `<iframe class="pdf-frame" src="${pdfViewerDoc.blobUrl || pdfViewerDoc.dataUrl}" title="${esc(pdfViewerDoc.nombre)}"></iframe>`;
   root.innerHTML = `
     <div class="pdf-backdrop" onclick="if(event.target===this) closePdfViewer()">
@@ -2499,6 +2545,7 @@ function renderPdfViewer(){
         ${cuerpo}
       </div>
     </div>`;
+  if(usarCanvas) renderizarPdfEnCanvas(pdfViewerDoc, tokenActual);
 }
 
 /* ---------------- Iconos (SVG en línea) ---------------- */
