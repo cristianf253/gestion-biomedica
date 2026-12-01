@@ -3717,6 +3717,9 @@ function renderInvList(){
   function celdaInv(eq, mIdx){
     const items = porCeldaInv[`${eq.id}_${mIdx}`];
     if(!items || items.length===0){
+      // Si la periodicidad de mantenimiento preventivo es "No aplica" (sin frecuencia definida),
+      // no se muestra el cuadro para programar: no tiene sentido ofrecer programar algo que no aplica.
+      if(!eq.frecuenciaPreventivaMeses) return `<td class="crono-cell"></td>`;
       if(!puedeProgramarPrev) return `<td class="crono-cell"></td>`;
       return `<td class="crono-cell"><button class="crono-add" title="Programar preventivo en ${MESES_LABEL_LARGO[mIdx]} de ${invMesesYear}" onclick="event.stopPropagation(); abrirProgramarRapido('${eq.id}', ${invMesesYear}, ${mIdx}, 'preventivo')">+</button></td>`;
     }
@@ -7101,6 +7104,8 @@ function renderCronoView(tipo){
   function celda(eq, mIdx){
     const items = porCelda[`${eq.id}_${mIdx}`];
     if(!items || items.length===0){
+      // Para preventivo: si la periodicidad del equipo es "No aplica", no se muestra el cuadro de programar.
+      if(tipo==='preventivo' && !eq.frecuenciaPreventivaMeses) return `<td class="crono-cell"></td>`;
       if(!puedeProgramar) return `<td class="crono-cell"></td>`;
       return `<td class="crono-cell"><button class="crono-add" title="Programar ${esc(info.label.toLowerCase())} en ${MESES_LABEL_LARGO[mIdx]} de ${year}" onclick="abrirProgramarRapido('${eq.id}', ${year}, ${mIdx}, '${tipo}')">+</button></td>`;
     }
