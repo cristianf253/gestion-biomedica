@@ -3599,6 +3599,7 @@ async function escanearReportesPendientesFirma(grupo){
   if(!window.pdfjsLib){ toast('No se pudo cargar el lector de PDF.'); return; }
   const candidatos = [];
   state.equipos.forEach(eq=>{
+    if(equipoEsComodato(eq)) return; // en comodato el mantenimiento lo hace el proveedor externo dueño del equipo; no aplica esta firma
     if(grupoTecnologiaEquipo(eq)!==grupo) return;
     protocolosPendientesDeEquipo(eq).forEach(doc=> candidatos.push({ eq, doc }));
   });
