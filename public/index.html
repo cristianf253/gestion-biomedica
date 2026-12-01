@@ -3497,19 +3497,25 @@ function protocolosPendientesDeEquipo(eq){
 }
 const FIRMA_REPORTE_OCR_MAX_PAGINAS = 6; // el recuadro buscado está casi siempre en la página 2; limita cuánto se recorre en reportes largos (con anexos de mediciones)
 const FIRMA_REPORTE_ESCALA_OCR = 200/72; // misma resolución ya validada para OCR de escaneos (ver ESCALA_RENDER_OCR_HV)
+// Sube esta versión cada vez que cambie la lógica de ubicarRecuadroFirmaReporte (el algoritmo de
+// detección): un resultado guardado en una versión anterior (doc.escaneoFirmaReporte) se ignora y
+// se vuelve a calcular, en vez de confiar en un resultado calculado con una lógica ya superada.
+const FIRMA_REPORTE_ALGORITMO_VERSION = 2;
 // Busca, en las primeras páginas de un PDF de protocolo ya cargado con pdf.js, la posición del
 // recuadro de firma de gestión de tecnología para el grupo indicado ('alta'|'baja'). Devuelve
-// {pageIndex, box:{x,y,width,height} (en puntos PDF, origen abajo-izquierda, listo para pdf-lib),
-// canvas, canvasBox} o null si no lo encuentra (o si la página donde aparecería está rotada: con
-// rotación, el mapeo de coordenadas de este cálculo simple ya no es confiable y se prefiere no
-// arriesgar un estampado mal ubicado). `worker` es un Tesseract.createWorker ya creado, para
-// reutilizarlo entre documentos de un mismo escaneo en lote.
+// {pageIndex, box:{x,y,width,height} (en puntos PDF reales, listos para pdf-lib), canvas, canvasBox}
+// o null si no lo encuentra. La etiqueta se busca por fila completa (uniendo las palabras de OCR en
+// esa fila), no por una sola palabra suelta, porque el OCR a veces la parte en más de un token (p.
+// ej. "INFRAESTRUCTURA" y "Y TECNOLOGIA" como dos palabras). La conversión de píxeles del canvas a
+// puntos PDF usa viewport.convertToPdfPoint (utilidad propia de pdf.js) en vez de voltear los ejes a
+// mano, para que funcione igual con cualquier rotación de página (0/90/180/270): muchos escaneos
+// reales traen metadato de rotación aunque se vean derechos, y antes esas páginas simplemente se
+// saltaban por completo (el bug que hacía fallar casi todos los documentos).
 async function ubicarRecuadroFirmaReporte(pdf, grupo, worker){
   const maxPaginas = Math.min(pdf.numPages, FIRMA_REPORTE_OCR_MAX_PAGINAS);
   const objetivos = ROTULO_FIRMA_GESTION_TECNOLOGIA[grupo] || [];
   for(let i=1; i<=maxPaginas; i++){
     const page = await pdf.getPage(i);
-    if(page.rotate){ continue; } // página rotada: se omite, ver nota arriba
     const scale = FIRMA_REPORTE_ESCALA_OCR;
     const viewport = page.getViewport({ scale });
     const canvas = document.createElement('canvas');
@@ -3520,34 +3526,52 @@ async function ubicarRecuadroFirmaReporte(pdf, grupo, worker){
     const words = (data.words||[])
       .map(w=> (w && w.bbox && w.text) ? { texto: normTxt(limpiarBordeCasillaOcr(w.text)), bbox:w.bbox } : null)
       .filter(w=> w && w.texto);
-    const objetivo = words.find(w=> objetivos.some(obj=>w.texto.includes(obj)));
-    if(!objetivo) continue;
-    const yCentro = (objetivo.bbox.y0 + objetivo.bbox.y1)/2;
-    const tolY = Math.max((objetivo.bbox.y1 - objetivo.bbox.y0) * 1.4, 10);
-    const vecinoIzquierdo = words
-      .filter(w=> w!==objetivo && Math.abs(((w.bbox.y0+w.bbox.y1)/2) - yCentro) <= tolY && w.bbox.x1 <= objetivo.bbox.x0
-        && ROTULOS_VECINOS_FIRMA_REPORTE[grupo].some(v=>w.texto.includes(v)))
-      .sort((a,b)=> b.bbox.x1 - a.bbox.x1)[0];
-    const pageWidthPt = viewport.width/scale, pageHeightPt = viewport.height/scale;
-    const margenDerechoPt = 12;
-    const labelLeftPt = objetivo.bbox.x0/scale, labelRightPt = objetivo.bbox.x1/scale;
-    const labelTopPt = pageHeightPt - objetivo.bbox.y0/scale; // borde superior de la etiqueta, en coords PDF (y crece hacia arriba)
-    const centroXPt = (labelLeftPt+labelRightPt)/2;
-    let cajaIzqPt = vecinoIzquierdo ? (vecinoIzquierdo.bbox.x1/scale + labelLeftPt)/2 : Math.max(labelLeftPt - 60, 8);
-    let cajaDerPt = Math.min(labelRightPt + 60, pageWidthPt - margenDerechoPt);
-    const anchoMin = 90;
-    if(cajaDerPt - cajaIzqPt < anchoMin){
-      cajaIzqPt = Math.max(cajaIzqPt, centroXPt - anchoMin/2);
-      cajaDerPt = Math.min(cajaDerPt, centroXPt + anchoMin/2);
+    if(!words.length) continue;
+    // Agrupa las palabras en "filas" por posición vertical (mismo criterio que lineasDesdeOcrWords).
+    const ordenadosPorY = words.slice().sort((a,b)=> (a.bbox.y0+a.bbox.y1) - (b.bbox.y0+b.bbox.y1));
+    const filas = [];
+    ordenadosPorY.forEach(w=>{
+      const yc = (w.bbox.y0+w.bbox.y1)/2;
+      const tol = Math.max((w.bbox.y1-w.bbox.y0)*0.8, 8);
+      let fila = filas.find(f=> Math.abs(f.yc-yc) <= tol);
+      if(!fila){ fila = { yc, palabras:[] }; filas.push(fila); }
+      fila.palabras.push(w);
+      fila.yc = (fila.yc*(fila.palabras.length-1)+yc)/fila.palabras.length;
+    });
+    let objetivo = null, filaObjetivo = null;
+    for(const fila of filas){
+      const enX = fila.palabras.slice().sort((a,b)=>a.bbox.x0-b.bbox.x0);
+      const textoFila = enX.map(w=>w.texto).join(' ');
+      if(!objetivos.some(obj=>textoFila.includes(obj))) continue;
+      // Palabra ancla: la que por sí sola trae el texto buscado; si el OCR la partió en varias
+      // palabras, se usa la última de la fila (la etiqueta siempre es la columna más a la derecha).
+      objetivo = enX.find(w=> objetivos.some(obj=>w.texto.includes(obj))) || enX[enX.length-1];
+      filaObjetivo = enX;
+      break;
     }
-    const altoCaja = 34, gapSobreEtiqueta = 3;
-    const cajaAbajoPt = labelTopPt + gapSobreEtiqueta;
-    const cajaArribaPt = cajaAbajoPt + altoCaja;
-    const canvasBox = {
-      x0: cajaIzqPt*scale, x1: cajaDerPt*scale,
-      y0: (pageHeightPt-cajaArribaPt)*scale, y1: (pageHeightPt-cajaAbajoPt)*scale
-    };
-    return { pageIndex: i-1, box: { x:cajaIzqPt, y:cajaAbajoPt, width:cajaDerPt-cajaIzqPt, height:altoCaja }, canvas, canvasBox };
+    if(!objetivo) continue;
+    const vecinoIzquierdo = filaObjetivo
+      .filter(w=> w!==objetivo && w.bbox.x1 <= objetivo.bbox.x0 && ROTULOS_VECINOS_FIRMA_REPORTE[grupo].some(v=>w.texto.includes(v)))
+      .sort((a,b)=> b.bbox.x1 - a.bbox.x1)[0];
+    const margenDerechoPx = 12*scale;
+    const labelLeftPx = objetivo.bbox.x0, labelRightPx = objetivo.bbox.x1, labelTopPx = objetivo.bbox.y0;
+    const centroXPx = (labelLeftPx+labelRightPx)/2;
+    let cajaIzqPx = vecinoIzquierdo ? (vecinoIzquierdo.bbox.x1 + labelLeftPx)/2 : Math.max(labelLeftPx - 60*scale, 8);
+    let cajaDerPx = Math.min(labelRightPx + 60*scale, viewport.width - margenDerechoPx);
+    const anchoMinPx = 90*scale;
+    if(cajaDerPx - cajaIzqPx < anchoMinPx){
+      cajaIzqPx = Math.max(cajaIzqPx, centroXPx - anchoMinPx/2);
+      cajaDerPx = Math.min(cajaDerPx, centroXPx + anchoMinPx/2);
+    }
+    const altoCajaPx = 34*scale, gapPx = 3*scale;
+    const cajaInferiorPx = labelTopPx - gapPx; // borde del recuadro más cercano a la etiqueta (justo encima)
+    const cajaSuperiorPx = cajaInferiorPx - altoCajaPx; // borde más alejado de la etiqueta
+    const canvasBox = { x0:cajaIzqPx, x1:cajaDerPx, y0:cajaSuperiorPx, y1:cajaInferiorPx };
+    const p1 = viewport.convertToPdfPoint(cajaIzqPx, cajaInferiorPx);
+    const p2 = viewport.convertToPdfPoint(cajaDerPx, cajaSuperiorPx);
+    const xMin = Math.min(p1[0], p2[0]), xMax = Math.max(p1[0], p2[0]);
+    const yMin = Math.min(p1[1], p2[1]), yMax = Math.max(p1[1], p2[1]);
+    return { pageIndex: i-1, box: { x:xMin, y:yMin, width:xMax-xMin, height:yMax-yMin }, canvas, canvasBox };
   }
   return null;
 }
@@ -3595,7 +3619,6 @@ let reportesFirmaSeleccion = new Set(); // ids de documentos marcados para firma
 let reportesFirmaGrupoActivo = 'baja';
 let reportesFirmaModal = null; // {grupo, items} — confirmación de firma masiva de reportes abierta
 async function escanearReportesPendientesFirma(grupo){
-  if(!window.Tesseract){ toast('No se pudo cargar el motor de OCR (revisa la conexión a internet).'); return; }
   if(!window.pdfjsLib){ toast('No se pudo cargar el lector de PDF.'); return; }
   const candidatos = [];
   state.equipos.forEach(eq=>{
@@ -3608,16 +3631,56 @@ async function escanearReportesPendientesFirma(grupo){
   if(candidatos.length===0){ toast('No hay reportes pendientes para revisar en este grupo.'); render(); return; }
   reportesFirmaEscaneo = { grupo, procesado:0, total:candidatos.length, cancelado:false, terminado:false };
   render();
-  const worker = await Tesseract.createWorker('spa', 1, {
-    logger: info=>{
-      if(info.status==='recognizing text' && typeof info.progress==='number' && reportesFirmaEscaneo){
-        const el = document.getElementById('reportes-firma-status');
-        if(el) el.textContent = `Revisando ${reportesFirmaEscaneo.procesado+1}/${reportesFirmaEscaneo.total} — ${Math.round(info.progress*100)}%`;
+  // Documentos ya revisados en una pasada anterior CON LA MISMA versión del algoritmo de detección
+  // (doc.escaneoFirmaReporte.algoritmoVersion — ver FIRMA_REPORTE_ALGORITMO_VERSION): se reutiliza
+  // ese resultado sin volver a abrir el PDF ni correr OCR (lo lento), para que un escaneo detenido a
+  // mitad de camino se pueda retomar más tarde —incluso en otra sesión— sin perder el trabajo ya
+  // hecho. Si el algoritmo cambió, esa marca queda obsoleta y el documento se vuelve a revisar.
+  const yaRevisados = candidatos.filter(({doc})=> doc.escaneoFirmaReporte && doc.escaneoFirmaReporte.algoritmoVersion===FIRMA_REPORTE_ALGORITMO_VERSION);
+  const porRevisar = candidatos.filter(({doc})=> !(doc.escaneoFirmaReporte && doc.escaneoFirmaReporte.algoritmoVersion===FIRMA_REPORTE_ALGORITMO_VERSION));
+  let worker = null;
+  if(porRevisar.length){
+    if(!window.Tesseract){ toast('No se pudo cargar el motor de OCR (revisa la conexión a internet).'); reportesFirmaEscaneo=null; render(); return; }
+    worker = await Tesseract.createWorker('spa', 1, {
+      logger: info=>{
+        if(info.status==='recognizing text' && typeof info.progress==='number' && reportesFirmaEscaneo){
+          const el = document.getElementById('reportes-firma-status');
+          if(el) el.textContent = `Revisando ${reportesFirmaEscaneo.procesado+1}/${reportesFirmaEscaneo.total} — ${Math.round(info.progress*100)}%`;
+        }
       }
-    }
-  });
+    });
+  }
+  const marcasPendientes = []; // actualizaciones de doc.escaneoFirmaReporte por guardar en lote
+  const volcarMarcas = ()=>{
+    if(!marcasPendientes.length) return;
+    const lote = marcasPendientes.splice(0, marcasPendientes.length);
+    commit(s=>{
+      lote.forEach(({equipoId, docId, marca})=>{
+        const eq = byId(s.equipos, equipoId);
+        const doc = eq && (eq.documentos||[]).find(d=>d.id===docId);
+        if(doc) doc.escaneoFirmaReporte = marca;
+      });
+    }, false); // marca interna de progreso: sin aviso emergente
+  };
   try{
-    for(const {eq, doc} of candidatos){
+    // 1) Reutiliza, sin abrir el PDF, lo ya revisado antes con este mismo algoritmo.
+    for(const {eq, doc} of yaRevisados){
+      if(!reportesFirmaEscaneo || reportesFirmaEscaneo.cancelado) break;
+      const base = { id:doc.id, equipoId:eq.id, equipoNombre:eq.nombre, equipoCodigo:eq.codigo, servicio:eq.servicio, docNombre:doc.nombre, fecha:doc.fecha };
+      const marca = doc.escaneoFirmaReporte;
+      if(marca.resultado==='ubicado'){
+        reportesFirmaResultados[grupo].push({ ...base, pageIndex:marca.pageIndex, box:marca.box, pareceFirmado:marca.pareceFirmado, miniatura:null });
+        if(!marca.pareceFirmado) reportesFirmaSeleccion.add(doc.id);
+      } else if(marca.resultado==='no_ubicado'){
+        reportesFirmaResultados[grupo].push({ ...base, noUbicado:true });
+      } else {
+        reportesFirmaResultados[grupo].push({ ...base, error:true });
+      }
+      reportesFirmaEscaneo.procesado++;
+      render();
+    }
+    // 2) El resto: con OCR completo, guardando la marca de progreso para la próxima vez.
+    for(const {eq, doc} of porRevisar){
       if(!reportesFirmaEscaneo || reportesFirmaEscaneo.cancelado) break;
       const base = { id:doc.id, equipoId:eq.id, equipoNombre:eq.nombre, equipoCodigo:eq.codigo, servicio:eq.servicio, docNombre:doc.nombre, fecha:doc.fecha };
       try{
@@ -3631,17 +3694,23 @@ async function escanearReportesPendientesFirma(grupo){
           const pareceFirmado = densidad > 0.015;
           reportesFirmaResultados[grupo].push({ ...base, pageIndex:hallazgo.pageIndex, box:hallazgo.box, pareceFirmado, miniatura: miniaturaDeCaja(hallazgo.canvas, hallazgo.canvasBox) });
           if(!pareceFirmado) reportesFirmaSeleccion.add(doc.id);
+          marcasPendientes.push({ equipoId:eq.id, docId:doc.id, marca:{ algoritmoVersion:FIRMA_REPORTE_ALGORITMO_VERSION, resultado:'ubicado', pageIndex:hallazgo.pageIndex, box:hallazgo.box, pareceFirmado, ts:new Date().toISOString() } });
         } else {
           reportesFirmaResultados[grupo].push({ ...base, noUbicado:true });
+          marcasPendientes.push({ equipoId:eq.id, docId:doc.id, marca:{ algoritmoVersion:FIRMA_REPORTE_ALGORITMO_VERSION, resultado:'no_ubicado', ts:new Date().toISOString() } });
         }
       }catch(e){
         reportesFirmaResultados[grupo].push({ ...base, error:true });
+        // Un error de lectura no se marca como revisado (puede ser algo pasajero): conviene
+        // reintentarlo la próxima vez en vez de darlo por perdido para siempre.
       }
       reportesFirmaEscaneo.procesado++;
+      if(marcasPendientes.length>=15) volcarMarcas();
       render();
     }
   } finally {
-    await worker.terminate();
+    volcarMarcas();
+    if(worker) await worker.terminate();
   }
   if(reportesFirmaEscaneo) reportesFirmaEscaneo.terminado = true;
   render();
