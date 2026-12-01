@@ -1,8 +1,9 @@
 <!doctype html>
-<html lang="es">
+<html lang="es" translate="no" class="notranslate">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="google" content="notranslate" />
 <title>Gestión Biomédica</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -836,7 +837,7 @@ const MODULOS_APP = {
 // Cronograma, Indicadores, Alertas, Responsables ni Configuración.
 const PERM_OPERATIVO_CONTRATISTA = { modulos:{
     inventario:    { acceder:true,  editar:false, pantallasBloqueadas:['inv-add','inv-edit','inv-import'] },
-    mantenimiento: { acceder:true,  editar:true, pantallasBloqueadas:['mant-prev-add','mant-firmas-pendientes'] },
+    mantenimiento: { acceder:true,  editar:true, pantallasBloqueadas:['mant-prev-add','mant-firmas-pendientes','mant-firmas-reportes'] },
     cronograma:    { acceder:true,  editar:false },
     indicadores:   { acceder:false, editar:false },
     alertas:       { acceder:true,  editar:false },
@@ -863,7 +864,7 @@ const ROLES_PERMISOS = {
   contratista_externo: PERM_OPERATIVO_CONTRATISTA,
   asistencial: { modulos:{
       inventario:    { acceder:true,  editar:false },
-      mantenimiento: { acceder:true,  editar:false, excepciones:{ 'mant-corr-add': { editar:true } } },
+      mantenimiento: { acceder:true,  editar:false, excepciones:{ 'mant-corr-add': { editar:true } }, pantallasBloqueadas:['mant-firmas-reportes'] },
       cronograma:    { acceder:false, editar:false },
       indicadores:   { acceder:false, editar:false },
       alertas:       { acceder:false, editar:false },
@@ -3456,6 +3457,417 @@ function confirmarFirmaMasiva(){
   if(root) root.innerHTML = '';
 }
 
+/* ---------------- Firmas de reportes de mantenimiento (Alta/Baja Tecnología) ----------------
+   Los reportes de mantenimiento preventivo los genera uno de dos grupos de biomédicos
+   (SINTRAOEMPUH): "Biomédico Alta Tecnología" o "Biomédico Baja Tecnología", según la
+   clasificación de riesgo del equipo. Se cargan a la app ya escaneados (ver handleProtocoloPdfUpload
+   / handleCorregirProtocoloVencido, que los nombra siempre "Protocolo cargado — <archivo>"), y
+   como se escanean antes de que el personal de gestión de tecnología alcance a firmarlos, llegan
+   con un recuadro de firma en blanco: "SUPERVISOR" en los de Baja Tecnología, "INFRAESTRUCTURA Y
+   TECNOLOGÍA" en los de Alta Tecnología (los otros dos recuadros de cada reporte — quien ejecuta y
+   quien recibe en el servicio — ya vienen firmados a mano al escanearlos).
+   Como son escaneos puros (sin capa de texto seleccionable), ubicar ese recuadro en cada PDF se
+   hace con el mismo OCR (Tesseract, con bbox por palabra) que ya usa la app para hojas de vida
+   escaneadas — ver extraerTextoPdfConOcrGenerico más arriba. */
+const EXCEPCIONES_ALTA_TECNOLOGIA = ['electrocardiografo','microscopio']; // equipos que, aunque su riesgo sea bajo, los atiende el grupo de Alta Tecnología
+const GRUPO_TECNOLOGIA_LABEL = { alta:'Alta Tecnología', baja:'Baja Tecnología' };
+// Palabra distintiva (impresa, no manuscrita) que identifica el recuadro de firma de gestión de
+// tecnología en cada formato, y las de los recuadros vecinos en la misma fila (sirven para acotar
+// el ancho del recuadro sin invadir la columna de al lado).
+const ROTULO_FIRMA_GESTION_TECNOLOGIA = { alta:['infraestructura'], baja:['supervisor'] };
+const ROTULOS_VECINOS_FIRMA_REPORTE = { alta:['recibe','servicio','ejecuta'], baja:['asistencial','contratista','mantenimiento'] };
+// Clasifica un equipo en el grupo de tecnología (Alta/Baja) que le hace el mantenimiento, según la
+// regla indicada por gestión de tecnología: riesgo I o IIA → Baja, salvo las excepciones de arriba
+// (electrocardiógrafo, microscopio) que siempre son Alta; riesgo IIB o III → Alta. Si el equipo no
+// tiene riesgo definido, no se puede clasificar (devuelve null).
+function grupoTecnologiaEquipo(eq){
+  if(!eq) return null;
+  const nombreNorm = normTxt(eq.nombre);
+  if(EXCEPCIONES_ALTA_TECNOLOGIA.some(p=>nombreNorm.includes(p))) return 'alta';
+  const riesgo = String(eq.riesgo||'').toUpperCase();
+  if(riesgo==='I' || riesgo==='IIA') return 'baja';
+  if(riesgo==='IIB' || riesgo==='III') return 'alta';
+  return null;
+}
+// Documentos adjuntos de un equipo que son reportes de mantenimiento escaneados (nombrados
+// automáticamente "Protocolo cargado — …" al subirlos) y que todavía no tienen registrada la firma
+// de gestión de tecnología en esta app (ver doc.firmaGestionTecnologia, que se agrega al firmarlos).
+function protocolosPendientesDeEquipo(eq){
+  return (eq.documentos||[]).filter(d=> d && d.nombre && /^protocolo cargado/i.test(d.nombre) && !d.firmaGestionTecnologia);
+}
+const FIRMA_REPORTE_OCR_MAX_PAGINAS = 6; // el recuadro buscado está casi siempre en la página 2; limita cuánto se recorre en reportes largos (con anexos de mediciones)
+const FIRMA_REPORTE_ESCALA_OCR = 200/72; // misma resolución ya validada para OCR de escaneos (ver ESCALA_RENDER_OCR_HV)
+// Busca, en las primeras páginas de un PDF de protocolo ya cargado con pdf.js, la posición del
+// recuadro de firma de gestión de tecnología para el grupo indicado ('alta'|'baja'). Devuelve
+// {pageIndex, box:{x,y,width,height} (en puntos PDF, origen abajo-izquierda, listo para pdf-lib),
+// canvas, canvasBox} o null si no lo encuentra (o si la página donde aparecería está rotada: con
+// rotación, el mapeo de coordenadas de este cálculo simple ya no es confiable y se prefiere no
+// arriesgar un estampado mal ubicado). `worker` es un Tesseract.createWorker ya creado, para
+// reutilizarlo entre documentos de un mismo escaneo en lote.
+async function ubicarRecuadroFirmaReporte(pdf, grupo, worker){
+  const maxPaginas = Math.min(pdf.numPages, FIRMA_REPORTE_OCR_MAX_PAGINAS);
+  const objetivos = ROTULO_FIRMA_GESTION_TECNOLOGIA[grupo] || [];
+  for(let i=1; i<=maxPaginas; i++){
+    const page = await pdf.getPage(i);
+    if(page.rotate){ continue; } // página rotada: se omite, ver nota arriba
+    const scale = FIRMA_REPORTE_ESCALA_OCR;
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const { data } = await worker.recognize(canvas, {}, { blocks:true });
+    const words = (data.words||[])
+      .map(w=> (w && w.bbox && w.text) ? { texto: normTxt(limpiarBordeCasillaOcr(w.text)), bbox:w.bbox } : null)
+      .filter(w=> w && w.texto);
+    const objetivo = words.find(w=> objetivos.some(obj=>w.texto.includes(obj)));
+    if(!objetivo) continue;
+    const yCentro = (objetivo.bbox.y0 + objetivo.bbox.y1)/2;
+    const tolY = Math.max((objetivo.bbox.y1 - objetivo.bbox.y0) * 1.4, 10);
+    const vecinoIzquierdo = words
+      .filter(w=> w!==objetivo && Math.abs(((w.bbox.y0+w.bbox.y1)/2) - yCentro) <= tolY && w.bbox.x1 <= objetivo.bbox.x0
+        && ROTULOS_VECINOS_FIRMA_REPORTE[grupo].some(v=>w.texto.includes(v)))
+      .sort((a,b)=> b.bbox.x1 - a.bbox.x1)[0];
+    const pageWidthPt = viewport.width/scale, pageHeightPt = viewport.height/scale;
+    const margenDerechoPt = 12;
+    const labelLeftPt = objetivo.bbox.x0/scale, labelRightPt = objetivo.bbox.x1/scale;
+    const labelTopPt = pageHeightPt - objetivo.bbox.y0/scale; // borde superior de la etiqueta, en coords PDF (y crece hacia arriba)
+    const centroXPt = (labelLeftPt+labelRightPt)/2;
+    let cajaIzqPt = vecinoIzquierdo ? (vecinoIzquierdo.bbox.x1/scale + labelLeftPt)/2 : Math.max(labelLeftPt - 60, 8);
+    let cajaDerPt = Math.min(labelRightPt + 60, pageWidthPt - margenDerechoPt);
+    const anchoMin = 90;
+    if(cajaDerPt - cajaIzqPt < anchoMin){
+      cajaIzqPt = Math.max(cajaIzqPt, centroXPt - anchoMin/2);
+      cajaDerPt = Math.min(cajaDerPt, centroXPt + anchoMin/2);
+    }
+    const altoCaja = 34, gapSobreEtiqueta = 3;
+    const cajaAbajoPt = labelTopPt + gapSobreEtiqueta;
+    const cajaArribaPt = cajaAbajoPt + altoCaja;
+    const canvasBox = {
+      x0: cajaIzqPt*scale, x1: cajaDerPt*scale,
+      y0: (pageHeightPt-cajaArribaPt)*scale, y1: (pageHeightPt-cajaAbajoPt)*scale
+    };
+    return { pageIndex: i-1, box: { x:cajaIzqPt, y:cajaAbajoPt, width:cajaDerPt-cajaIzqPt, height:altoCaja }, canvas, canvasBox };
+  }
+  return null;
+}
+// Fracción de píxeles "oscuros" (posible tinta) dentro del recuadro detectado, en el canvas donde
+// se renderizó la página — se usa para adivinar si ese recuadro ya tiene una firma manuscrita (y
+// así no premarcarlo para firmar de nuevo encima).
+function densidadTintaEnCaja(canvas, canvasBox){
+  try{
+    const ctx = canvas.getContext('2d');
+    const x0 = Math.max(0, Math.round(canvasBox.x0)), y0 = Math.max(0, Math.round(canvasBox.y0));
+    const x1 = Math.min(canvas.width, Math.round(canvasBox.x1)), y1 = Math.min(canvas.height, Math.round(canvasBox.y1));
+    const w = x1-x0, h = y1-y0;
+    if(w<=0||h<=0) return 0;
+    const { data } = ctx.getImageData(x0,y0,w,h);
+    let oscuros = 0;
+    for(let p=0; p<data.length; p+=4){
+      const lum = 0.299*data[p] + 0.587*data[p+1] + 0.114*data[p+2];
+      if(lum < 170) oscuros++;
+    }
+    return oscuros/(w*h);
+  }catch(e){ return 0; }
+}
+// Miniatura (PNG en dataURL) de la zona alrededor del recuadro detectado, con el recuadro
+// resaltado, para que la persona pueda confirmar de un vistazo que quedó bien ubicado antes de
+// firmar en lote.
+function miniaturaDeCaja(canvas, canvasBox){
+  try{
+    const pad = 14;
+    const x0 = Math.max(0, Math.round(canvasBox.x0-pad)), y0 = Math.max(0, Math.round(canvasBox.y0-pad*2.2));
+    const w = Math.min(canvas.width-x0, Math.round((canvasBox.x1-canvasBox.x0)+pad*2));
+    const h = Math.min(canvas.height-y0, Math.round((canvasBox.y1-canvasBox.y0)+pad*3.2));
+    if(w<=0||h<=0) return null;
+    const out = document.createElement('canvas');
+    out.width = w; out.height = h;
+    const octx = out.getContext('2d');
+    octx.drawImage(canvas, x0,y0,w,h, 0,0,w,h);
+    octx.strokeStyle = '#2563eb'; octx.lineWidth = 2;
+    octx.strokeRect(canvasBox.x0-x0, canvasBox.y0-y0, canvasBox.x1-canvasBox.x0, canvasBox.y1-canvasBox.y0);
+    return out.toDataURL('image/png');
+  }catch(e){ return null; }
+}
+let reportesFirmaEscaneo = null; // {grupo, procesado, total, cancelado, terminado} — progreso del escaneo en curso
+let reportesFirmaResultados = { alta:[], baja:[] }; // resultados del último escaneo por grupo (solo en memoria, no se guarda)
+let reportesFirmaSeleccion = new Set(); // ids de documentos marcados para firmar en el grupo activo
+let reportesFirmaGrupoActivo = 'baja';
+let reportesFirmaModal = null; // {grupo, items} — confirmación de firma masiva de reportes abierta
+async function escanearReportesPendientesFirma(grupo){
+  if(!window.Tesseract){ toast('No se pudo cargar el motor de OCR (revisa la conexión a internet).'); return; }
+  if(!window.pdfjsLib){ toast('No se pudo cargar el lector de PDF.'); return; }
+  const candidatos = [];
+  state.equipos.forEach(eq=>{
+    if(grupoTecnologiaEquipo(eq)!==grupo) return;
+    protocolosPendientesDeEquipo(eq).forEach(doc=> candidatos.push({ eq, doc }));
+  });
+  reportesFirmaResultados[grupo] = [];
+  reportesFirmaSeleccion.clear();
+  if(candidatos.length===0){ toast('No hay reportes pendientes para revisar en este grupo.'); render(); return; }
+  reportesFirmaEscaneo = { grupo, procesado:0, total:candidatos.length, cancelado:false, terminado:false };
+  render();
+  const worker = await Tesseract.createWorker('spa', 1, {
+    logger: info=>{
+      if(info.status==='recognizing text' && typeof info.progress==='number' && reportesFirmaEscaneo){
+        const el = document.getElementById('reportes-firma-status');
+        if(el) el.textContent = `Revisando ${reportesFirmaEscaneo.procesado+1}/${reportesFirmaEscaneo.total} — ${Math.round(info.progress*100)}%`;
+      }
+    }
+  });
+  try{
+    for(const {eq, doc} of candidatos){
+      if(!reportesFirmaEscaneo || reportesFirmaEscaneo.cancelado) break;
+      const base = { id:doc.id, equipoId:eq.id, equipoNombre:eq.nombre, equipoCodigo:eq.codigo, servicio:eq.servicio, docNombre:doc.nombre, fecha:doc.fecha };
+      try{
+        const dataUrl = await contenidoDocumento(doc);
+        if(!dataUrl) throw new Error('sin contenido');
+        const buf = await dataUrlToBlob(dataUrl).arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({ data:buf }).promise;
+        const hallazgo = await ubicarRecuadroFirmaReporte(pdf, grupo, worker);
+        if(hallazgo){
+          const densidad = densidadTintaEnCaja(hallazgo.canvas, hallazgo.canvasBox);
+          const pareceFirmado = densidad > 0.015;
+          reportesFirmaResultados[grupo].push({ ...base, pageIndex:hallazgo.pageIndex, box:hallazgo.box, pareceFirmado, miniatura: miniaturaDeCaja(hallazgo.canvas, hallazgo.canvasBox) });
+          if(!pareceFirmado) reportesFirmaSeleccion.add(doc.id);
+        } else {
+          reportesFirmaResultados[grupo].push({ ...base, noUbicado:true });
+        }
+      }catch(e){
+        reportesFirmaResultados[grupo].push({ ...base, error:true });
+      }
+      reportesFirmaEscaneo.procesado++;
+      render();
+    }
+  } finally {
+    await worker.terminate();
+  }
+  if(reportesFirmaEscaneo) reportesFirmaEscaneo.terminado = true;
+  render();
+}
+function cancelarEscaneoReportesFirma(){
+  if(reportesFirmaEscaneo) reportesFirmaEscaneo.cancelado = true;
+}
+function cambiarGrupoReportesFirma(grupo){
+  reportesFirmaGrupoActivo = grupo;
+  reportesFirmaSeleccion.clear();
+  render();
+}
+function toggleReporteFirmaSeleccion(docId, checked){
+  if(checked) reportesFirmaSeleccion.add(docId); else reportesFirmaSeleccion.delete(docId);
+  actualizarBarraReportesFirma();
+}
+function toggleReporteFirmaSeleccionTodo(checked){
+  document.querySelectorAll('input.reporte-firma-check').forEach(c=>{
+    c.checked = checked;
+    if(checked) reportesFirmaSeleccion.add(c.value); else reportesFirmaSeleccion.delete(c.value);
+  });
+  actualizarBarraReportesFirma();
+}
+function actualizarBarraReportesFirma(){
+  const n = reportesFirmaSeleccion.size;
+  const contador = document.getElementById('reportes-firma-contador');
+  if(contador) contador.textContent = n===1 ? '1 reporte seleccionado' : `${n} reportes seleccionados`;
+  const barra = document.getElementById('reportes-firma-barra');
+  if(barra) barra.style.display = n>0 ? 'flex' : 'none';
+}
+const ROLES_FIRMA_REPORTES = ['administrador','coordinador_biomedico','biomedico_administrativo'];
+function abrirFirmaReportesMasiva(){
+  const usr = usuarioActual();
+  if(!usr || !ROLES_FIRMA_REPORTES.includes(usr.rol)){ toast('No tienes permiso para firmar estos reportes'); return; }
+  const grupo = reportesFirmaGrupoActivo;
+  const items = (reportesFirmaResultados[grupo]||[]).filter(it=> !it.noUbicado && !it.error && reportesFirmaSeleccion.has(it.id));
+  if(items.length===0){ toast('Selecciona al menos un reporte para firmar'); return; }
+  reportesFirmaModal = { grupo, items };
+  renderReportesFirmaModal();
+}
+function cerrarReportesFirmaModal(){
+  reportesFirmaModal = null;
+  const root = document.getElementById('modal-root');
+  if(root) root.innerHTML = '';
+}
+function actualizarBotonReportesFirmaModal(){
+  const chk = document.getElementById('reportes-firma-ack');
+  const btn = document.getElementById('reportes-firma-confirmar-btn');
+  if(btn) btn.disabled = !(chk && chk.checked);
+}
+function renderReportesFirmaModal(){
+  const root = document.getElementById('modal-root');
+  if(!root || !reportesFirmaModal) return;
+  const { grupo, items } = reportesFirmaModal;
+  const rotuloRecuadro = grupo==='baja' ? 'SUPERVISOR' : 'INFRAESTRUCTURA Y TECNOLOGÍA';
+  root.innerHTML = `
+    <div class="modal-backdrop" onclick="if(event.target===this) cerrarReportesFirmaModal()">
+      <div class="modal" style="max-width:560px;">
+        <h3>Firmar ${items.length} reporte(s) de ${GRUPO_TECNOLOGIA_LABEL[grupo]} a la vez</h3>
+        <div class="helper-banner warn" style="margin-bottom:14px;">
+          ${icon('alert',18)}
+          <div><b>Estás a punto de estampar una sola firma en ${items.length} reporte(s) de mantenimiento escaneados</b>, en el recuadro "${rotuloRecuadro}" detectado automáticamente en cada uno. Revisa la vista previa antes de continuar; esta acción no se puede deshacer.</div>
+        </div>
+        <div class="table-wrap" style="max-height:260px;overflow:auto;margin-bottom:14px;">
+          <table>
+            <thead><tr><th>Vista previa</th><th>Equipo</th><th>Reporte</th></tr></thead>
+            <tbody>
+              ${items.map(it=>`<tr>
+                <td>${it.miniatura?`<img src="${it.miniatura}" style="width:130px;border-radius:6px;border:1px solid var(--border);"/>`:'—'}</td>
+                <td><b>${esc(it.equipoNombre)}</b><div class="cell-muted" style="font-size:11.5px;">${esc(it.equipoCodigo||'')} · ${esc(it.servicio||'')}</div></td>
+                <td style="font-size:12.3px;">${esc(it.docNombre)}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        ${renderFirmaCanvas('reportes-firma-canvas')}
+        <label class="checkline" style="margin-top:14px;">
+          <input type="checkbox" id="reportes-firma-ack" onchange="actualizarBotonReportesFirmaModal()"/>
+          He revisado la vista previa de los ${items.length} reporte(s) seleccionados y confirmo que mi firma aplica a todos ellos.
+        </label>
+        <div class="btnrow" style="margin-top:16px;">
+          <button class="btn" onclick="cerrarReportesFirmaModal()">Cancelar</button>
+          <button class="btn btn-primary" id="reportes-firma-confirmar-btn" disabled onclick="confirmarReportesFirmaMasiva()">Confirmar firma</button>
+        </div>
+      </div>
+    </div>`;
+  initFirmasEnPantalla();
+}
+// Estampa la firma (imagen PNG dibujada a mano) en el recuadro ya detectado de cada reporte
+// seleccionado, usando PDFLib (no requiere volver a hacer OCR: la posición ya se calculó en el
+// escaneo). Devuelve cuántos se firmaron bien, cuántos fallaron y los ids de los que sí quedaron
+// firmados (para poder quitarlos de la lista en pantalla sin tocar los que fallaron).
+async function firmarReportesSeleccionados(grupo, items, firmaPngDataUrl, usr){
+  if(!window.PDFLib || !window.PDFLib.PDFDocument){ return { ok:0, error:items.length, erroresNombres:items.map(it=>it.docNombre), idsOk:new Set() }; }
+  const { PDFDocument } = window.PDFLib;
+  const idsOk = new Set();
+  let errorCount = 0;
+  const erroresNombres = [];
+  const actualizaciones = [];
+  for(const item of items){
+    try{
+      const eq = byId(state.equipos, item.equipoId);
+      const doc = eq && (eq.documentos||[]).find(d=>d.id===item.id);
+      if(!eq || !doc) throw new Error('documento no encontrado');
+      const dataUrl = await contenidoDocumento(doc);
+      if(!dataUrl) throw new Error('sin contenido');
+      const pdfDoc = await PDFDocument.load(dataUrlABytes(dataUrl), { ignoreEncryption:true });
+      const pagina = pdfDoc.getPages()[item.pageIndex];
+      if(!pagina) throw new Error('página no encontrada');
+      const pngImage = await pdfDoc.embedPng(dataUrlABytes(firmaPngDataUrl));
+      const dims = pngImage.scale(1);
+      const { box } = item;
+      const escalaImg = Math.min(box.width/dims.width, box.height/dims.height, 1);
+      const wImg = dims.width*escalaImg, hImg = dims.height*escalaImg;
+      pagina.drawImage(pngImage, { x: box.x + (box.width-wImg)/2, y: box.y + (box.height-hImg)/2, width:wImg, height:hImg });
+      const bytes = await pdfDoc.save();
+      const nuevoDataUrl = await readFileAsDataUrl(new Blob([bytes], { type:'application/pdf' }));
+      actualizaciones.push({ equipoId:eq.id, docId:doc.id, nuevoDataUrl, tamano:bytes.length });
+      idsOk.add(item.id);
+    }catch(e){
+      errorCount++;
+      erroresNombres.push(item.docNombre||item.equipoNombre||'(desconocido)');
+    }
+  }
+  if(actualizaciones.length){
+    await Promise.all(actualizaciones.map(a=>guardarContenidoDocumento(a.docId, a.nuevoDataUrl)));
+    const ts = new Date().toISOString();
+    commit(s=>{
+      actualizaciones.forEach(a=>{
+        const eq = byId(s.equipos, a.equipoId);
+        const doc = eq && (eq.documentos||[]).find(d=>d.id===a.docId);
+        if(!doc) return;
+        doc.tamano = a.tamano;
+        doc.firmaGestionTecnologia = { nombre:usr.nombre, rol:usr.rol, ts };
+      });
+    }, `${idsOk.size} reporte(s) de ${GRUPO_TECNOLOGIA_LABEL[grupo]} firmado(s) ✓${errorCount? ` (${errorCount} con error)`:''}`);
+  }
+  return { ok:idsOk.size, error:errorCount, erroresNombres, idsOk };
+}
+async function confirmarReportesFirmaMasiva(){
+  if(!reportesFirmaModal) return;
+  const { grupo, items } = reportesFirmaModal;
+  const chk = document.getElementById('reportes-firma-ack');
+  if(!chk || !chk.checked){ toast('Confirma que revisaste los reportes seleccionados'); return; }
+  if(firmaVacia('reportes-firma-canvas')){ toast('Dibuja tu firma antes de continuar'); return; }
+  const usr = usuarioActual();
+  if(!usr || !ROLES_FIRMA_REPORTES.includes(usr.rol)){ toast('No tienes permiso para firmar estos reportes'); return; }
+  const dataUrl = firmaDataUrl('reportes-firma-canvas');
+  const btn = document.getElementById('reportes-firma-confirmar-btn');
+  if(btn){ btn.disabled = true; btn.textContent = 'Firmando…'; }
+  const resultados = await firmarReportesSeleccionados(grupo, items, dataUrl, usr);
+  reportesFirmaResultados[grupo] = (reportesFirmaResultados[grupo]||[]).filter(it=> !resultados.idsOk.has(it.id));
+  reportesFirmaSeleccion.clear();
+  reportesFirmaModal = null;
+  const root = document.getElementById('modal-root');
+  if(root) root.innerHTML = '';
+  render();
+  if(resultados.error>0) toast(`${resultados.error} reporte(s) no se pudieron firmar: ${resultados.erroresNombres.slice(0,3).join(', ')}`);
+}
+function renderMantFirmasReportes(){
+  const grupo = reportesFirmaGrupoActivo;
+  const escaneo = reportesFirmaEscaneo;
+  const enProgreso = !!(escaneo && escaneo.grupo===grupo && !escaneo.terminado && !escaneo.cancelado);
+  const yaEscaneado = !!(escaneo && escaneo.grupo===grupo && (escaneo.terminado || escaneo.cancelado));
+  const resultados = reportesFirmaResultados[grupo] || [];
+  const encontrados = resultados.filter(it=>!it.noUbicado && !it.error);
+  const noUbicados = resultados.filter(it=>it.noUbicado);
+  const conError = resultados.filter(it=>it.error);
+  reportesFirmaSeleccion.forEach(id=>{ if(!encontrados.some(it=>it.id===id)) reportesFirmaSeleccion.delete(id); });
+  return `
+  <div class="page-head"><h1>Firmas de reportes de mantenimiento</h1><p>Estampa la firma de gestión de tecnología en los reportes de mantenimiento preventivo (Alta y Baja Tecnología) que se cargaron ya escaneados, antes de que alcanzaran a firmarlos por completo.</p></div>
+  <div class="btnrow" style="margin-bottom:14px;">
+    <button class="btn ${grupo==='baja'?'btn-primary':''}" onclick="cambiarGrupoReportesFirma('baja')">Baja Tecnología</button>
+    <button class="btn ${grupo==='alta'?'btn-primary':''}" onclick="cambiarGrupoReportesFirma('alta')">Alta Tecnología</button>
+  </div>
+  <div class="card card-pad">
+    ${enProgreso ? `
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        ${icon('clock',18)}<span id="reportes-firma-status">Revisando ${escaneo.procesado}/${escaneo.total}…</span>
+        <button class="btn btn-sm" style="margin-left:auto;" onclick="cancelarEscaneoReportesFirma()">${icon('x',13)}Detener</button>
+      </div>
+      <div style="height:6px;background:var(--border);border-radius:4px;margin-top:10px;overflow:hidden;">
+        <div style="height:100%;background:var(--accent);width:${escaneo.total?Math.round(escaneo.procesado/escaneo.total*100):0}%;"></div>
+      </div>` : `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <span style="font-size:13.3px;color:var(--text-2);">${yaEscaneado
+          ? `Última revisión: ${encontrados.length} reporte(s) pendiente(s) hallado(s)${noUbicados.length?`, ${noUbicados.length} sin ubicar automáticamente`:''}${conError.length?`, ${conError.length} con error de lectura`:''}.`
+          : 'Aún no se ha revisado este grupo en esta sesión.'}</span>
+        <button class="btn btn-primary btn-sm" onclick="escanearReportesPendientesFirma('${grupo}')">${icon('search',14)}${yaEscaneado?'Volver a revisar':'Buscar reportes pendientes'}</button>
+      </div>`}
+  </div>
+  ${encontrados.length ? `
+  <div class="card card-pad" style="margin-top:14px;">
+    <label class="checkline" style="margin-bottom:10px;">
+      <input type="checkbox" id="reportes-firma-sel-todo" onchange="toggleReporteFirmaSeleccionTodo(this.checked)"/>
+      Seleccionar todos (${encontrados.length})
+    </label>
+    <div class="doc-list">
+      ${encontrados.map(it=>`
+      <div class="doc-row" style="align-items:flex-start;cursor:default;">
+        <input type="checkbox" class="reporte-firma-check" value="${it.id}" ${reportesFirmaSeleccion.has(it.id)?'checked':''} onchange="toggleReporteFirmaSeleccion('${it.id}', this.checked)" style="margin-top:4px;width:auto;"/>
+        ${it.miniatura?`<img src="${it.miniatura}" style="width:110px;border-radius:6px;border:1px solid var(--border);margin:0 10px;"/>`:''}
+        <div class="doc-info">
+          <div class="doc-name">${esc(it.equipoNombre)}${it.equipoCodigo?` · ${esc(it.equipoCodigo)}`:''}</div>
+          <div class="doc-meta">${esc(it.servicio||'')} — ${esc(it.docNombre)}${it.pareceFirmado?' · <b>parece tener firma ya (revisar)</b>':''}</div>
+        </div>
+      </div>`).join('')}
+    </div>
+  </div>` : ''}
+  ${noUbicados.length || conError.length ? `
+  <div class="card card-pad" style="margin-top:14px;">
+    <div class="section-title" style="margin-top:0;">Para revisar manualmente (${noUbicados.length+conError.length})</div>
+    <p style="font-size:12.8px;color:var(--text-3);">${noUbicados.length?'No se pudo ubicar automáticamente el recuadro de firma en estos reportes.':''}${noUbicados.length&&conError.length?' ':''}${conError.length?'Estos no se pudieron leer.':''} Ábrelos desde el equipo correspondiente para revisarlos a mano.</p>
+    <div class="doc-list">
+      ${[...noUbicados, ...conError].map(it=>`<div class="doc-row" onclick="go('inv-detalle',{id:'${it.equipoId}'},'Equipo')">
+        <div class="doc-icon">${icon('filePdf',16)}</div>
+        <div class="doc-info"><div class="doc-name">${esc(it.equipoNombre)}</div><div class="doc-meta">${esc(it.servicio||'')} — ${esc(it.docNombre)}</div></div>
+      </div>`).join('')}
+    </div>
+  </div>` : ''}
+  <div id="reportes-firma-barra" class="helper-banner" style="display:none;align-items:center;justify-content:space-between;margin-top:14px;">
+    <span id="reportes-firma-contador" style="font-weight:600;"></span>
+    <button type="button" class="btn btn-primary btn-sm" onclick="abrirFirmaReportesMasiva()">${icon('edit',14)}Firmar seleccionados</button>
+  </div>
+  `;
+}
+
 /* ================= RENDER PRINCIPAL ================= */
 function render(){
   const app = document.getElementById('app');
@@ -3564,6 +3976,7 @@ function renderScreen(scr){
       case 'mant-detalle': return renderMantDetalle(scr.params.id);
       case 'mant-checklist': return renderMantChecklist(scr.params.id);
       case 'mant-firmas-pendientes': return renderMantFirmasPendientes();
+      case 'mant-firmas-reportes': return renderMantFirmasReportes();
       case 'crono-menu': return renderCronoMenu();
       case 'crono-view': return renderCronoView(scr.params.tipo);
       case 'ind-menu': return renderIndMenu();
@@ -5794,8 +6207,8 @@ function renderInvDetail(id){
       <div class="doc-row" onclick="openPdfViewer('${id}','${d.id}')">
         <div class="doc-icon">${icon('filePdf',16)}</div>
         <div class="doc-info">
-          <div class="doc-name">${esc(d.nombre)}</div>
-          <div class="doc-meta">${fmtBytes(d.tamano)} · Cargado ${fmtDate(d.fecha)}</div>
+          <div class="doc-name">${esc(d.nombre)}${d.firmaGestionTecnologia?` ${chip('Firmado por gestión de tecnología','good')}`:''}</div>
+          <div class="doc-meta">${fmtBytes(d.tamano)} · Cargado ${fmtDate(d.fecha)}${d.firmaGestionTecnologia?` · Firmado por ${esc(d.firmaGestionTecnologia.nombre)} el ${fmtDateTime(d.firmaGestionTecnologia.ts)}`:''}</div>
         </div>
         <button type="button" class="doc-del" title="Eliminar" onclick="event.stopPropagation(); askRemoveDoc('${id}','${d.id}')">${icon('trash',14)}</button>
       </div>`).join('')}
@@ -5962,6 +6375,7 @@ function renderMantMenu(){
     ${puedeAccederScreen('mant-prev-menu') ? tileButton({icon:'calendar', title:'Información de preventivos', desc:'Programación periódica y cumplimiento de mantenimientos preventivos.', onclick:"go('mant-prev-menu',{},'Información de preventivos')", count: activosPreventivos().length, footLabel:'activos'}) : ''}
     ${tileButton({icon:'wrench', title:'Solicitud de correctivo', desc:'Solicitudes de reparación ante fallas o averías.', onclick:"go('mant-corr-menu',{},'Solicitud de correctivo')", count: activosCorrectivos().length, footLabel:'activas'})}
     ${puedeAccederScreen('mant-firmas-pendientes') ? tileButton({icon:'edit', title:'Firmas pendientes', desc:'Preventivos completados a la espera de aceptación del servicio o de aprobación del biomédico administrativo.', onclick:"go('mant-firmas-pendientes',{},'Firmas pendientes')", count: firmasPendientesParaUsuario().length, footLabel:'pendientes'}) : ''}
+    ${puedeAccederScreen('mant-firmas-reportes') ? tileButton({icon:'filePdf', title:'Firmas de reportes (Alta/Baja Tecnología)', desc:'Estampa la firma de gestión de tecnología en los reportes de mantenimiento preventivo ya escaneados que quedaron sin ese recuadro firmado.', onclick:"go('mant-firmas-reportes',{},'Firmas de reportes')"}) : ''}
   </div>`;
 }
 /* Clasifica el preventivo de un equipo en exactamente un estado: ejecutado, programado, vencido o sin_programar. */
