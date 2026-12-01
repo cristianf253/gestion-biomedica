@@ -2455,6 +2455,16 @@ function openPdfInNewTab(){
     setTimeout(()=>URL.revokeObjectURL(url), 60000);
   }catch(e){ toast('No se pudo abrir el archivo en una pestaña nueva.'); }
 }
+function esIOSSafari(){
+  // iPhone/iPad (iPadOS reporta platform "MacIntel" pero con soporte táctil). En estos navegadores,
+  // el visor de PDF embebido en un <iframe> (sobre todo con blob: URLs) suele mostrar solo una parte
+  // del documento o no permitir desplazarse por todas las páginas; abrir en una pestaña nueva sí
+  // funciona porque usa el visor nativo completo de Safari.
+  try{
+    const ua = navigator.userAgent || '';
+    return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }catch(e){ return false; }
+}
 function askRemoveDoc(equipoId, docId){
   const eq = byId(state.equipos, equipoId);
   const doc = eq && (eq.documentos||[]).find(d=>d.id===docId);
@@ -2473,7 +2483,9 @@ function renderPdfViewer(){
     ? `<div class="pdf-frame" style="display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);">${icon('clock',20)}<span>Cargando documento…</span></div>`
     : pdfViewerDoc.error
       ? `<div class="pdf-frame" style="display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);text-align:center;padding:20px;">${icon('alert',20)}<span>No se pudo cargar el contenido de este documento.</span></div>`
-      : `<iframe class="pdf-frame" src="${pdfViewerDoc.blobUrl || pdfViewerDoc.dataUrl}" title="${esc(pdfViewerDoc.nombre)}"></iframe>`;
+      : esIOSSafari()
+        ? `<div class="pdf-frame" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:var(--muted);text-align:center;padding:24px;">${icon('filePdf',28)}<span>En iPhone/iPad, Safari no puede mostrar el documento completo dentro de esta ventana.<br>Ábrelo en una pestaña nueva para verlo completo.</span><button class="btn btn-primary btn-sm" onclick="openPdfInNewTab()">${icon('external',13)}Abrir en pestaña nueva</button></div>`
+        : `<iframe class="pdf-frame" src="${pdfViewerDoc.blobUrl || pdfViewerDoc.dataUrl}" title="${esc(pdfViewerDoc.nombre)}"></iframe>`;
   root.innerHTML = `
     <div class="pdf-backdrop" onclick="if(event.target===this) closePdfViewer()">
       <div class="pdf-modal">
