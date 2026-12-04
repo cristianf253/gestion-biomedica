@@ -938,15 +938,26 @@ function serviciosDeResponsable(r){
   if(Array.isArray(r.serviciosAsignados)) return r.serviciosAsignados;
   return r.servicioAsignado ? [r.servicioAsignado] : [];
 }
+// Clave de comparación para nombres de "servicio": el campo es texto libre y con los años se han
+// colado variantes del mismo servicio que solo difieren en mayúsculas/espacios (ej. responsables
+// con "Consulta Externa" asignado mientras los equipos usan "CONSULTA EXTERNA"), lo que hacía que
+// el permiso "no diera" aunque a simple vista pareciera el mismo servicio. Toda comparación de
+// servicio (¿tiene este responsable este servicio asignado?) debe pasar por aquí, nunca por ===
+// ni .includes() directo sobre los nombres tal cual se guardaron.
+function servicioClave(s){
+  return (s||'').trim().toUpperCase();
+}
 function responsableTieneServicio(r, servicio){
-  return !!servicio && serviciosDeResponsable(r).includes(servicio);
+  if(!servicio) return false;
+  const clave = servicioClave(servicio);
+  return serviciosDeResponsable(r).some(sv=>servicioClave(sv)===clave);
 }
 // Devuelve los equipos de cualquiera de los servicios asignados al usuario con sesión iniciada (rol Asistencial).
 function equiposDeServicioUsuario(){
   const usr = usuarioActual();
-  const servicios = serviciosDeResponsable(usr);
+  const servicios = serviciosDeResponsable(usr).map(servicioClave);
   if(servicios.length===0) return [];
-  return state.equipos.filter(e=>servicios.includes(e.servicio));
+  return state.equipos.filter(e=>servicios.includes(servicioClave(e.servicio)));
 }
 // Un responsable con rol Biomédico Administrativo puede tener asignados uno o varios contratos
 // bajo su supervisión (aprueba y firma los preventivos completados de los equipos de esos
@@ -1155,12 +1166,25 @@ const SERVICIOS_SUG = ['UCI Adultos','UCI Neonatal','Urgencias','Quirófano','Ho
 // un campo de texto libre) al crear o editar un equipo, así una persona no puede crear sin darse
 // cuenta un servicio nuevo por un simple error de tipeo/acentos/mayúsculas — ver renderInvForm.
 function serviciosConocidos(){
-  return [...new Set([
+  // Varias fuentes pueden nombrar el mismo servicio con distinta mayúscula/espaciado
+  // (ej. "CONSULTA EXTERNA" en el inventario real vs "Consulta Externa" en SERVICIOS_SUG).
+  // Si se ofrecieran ambas formas como opciones distintas, una persona podía sin darse cuenta
+  // asignarle a un responsable la forma "equivocada" y que luego el permiso no coincidiera con
+  // el servicio real del equipo (ver servicioClave/responsableTieneServicio). Por eso aquí se
+  // deduplica por forma normalizada, dando prioridad a la forma que YA está en uso real
+  // (Configuración › Servicios y, sobre todo, el inventario) sobre la sugerencia genérica.
+  const candidatos = [
     ...state.servicios.map(s=>s.nombre),
-    ...SERVICIOS_SUG,
     ...state.equipos.map(e=>e.servicio),
     ...state.equipos.map(e=>e.servicioAnterior),
-  ])].filter(Boolean).sort((a,b)=>a.localeCompare(b,'es'));
+    ...SERVICIOS_SUG,
+  ].filter(Boolean);
+  const porClave = new Map();
+  for(const c of candidatos){
+    const clave = servicioClave(c);
+    if(!porClave.has(clave)) porClave.set(clave, c);
+  }
+  return [...porClave.values()].sort((a,b)=>a.localeCompare(b,'es'));
 }
 // Catálogo de consultorios/áreas de Consulta Externa ya usados en el inventario (campo libre
 // "ubicación" de cada equipo) — igual que serviciosConocidos(), el catálogo real son los nombres
@@ -4220,9 +4244,9 @@ function setInvMesesYear(delta){ invMesesYear += delta; render(); }
 function serviciosOptionsAgrupadas(servicios, usr, agrupar, selectedValue){
   const opt = s => `<option value="${esc(s)}" ${selectedValue===s?'selected':''}>${esc(s)}</option>`;
   if(!agrupar) return servicios.map(opt).join('');
-  const propios = new Set(serviciosDeResponsable(usr));
-  const asignados = servicios.filter(s=>propios.has(s));
-  const conContrato = servicios.filter(s=>!propios.has(s));
+  const propios = new Set(serviciosDeResponsable(usr).map(servicioClave));
+  const asignados = servicios.filter(s=>propios.has(servicioClave(s)));
+  const conContrato = servicios.filter(s=>!propios.has(servicioClave(s)));
   let html = '';
   if(asignados.length) html += `<optgroup label="Servicios asignados">${asignados.map(opt).join('')}</optgroup>`;
   if(conContrato.length) html += `<optgroup label="Servicios con contratos">${conContrato.map(opt).join('')}</optgroup>`;
@@ -7073,10 +7097,10 @@ function submitReasignarCorrectivo(ev, id){
     if(actualizarCobertura && eq){
       const antiguo = byId(s.responsables, usr.id);
       const nuevoResp = byId(s.responsables, nuevo.id);
-      if(antiguo) antiguo.serviciosAsignados = serviciosDeResponsable(antiguo).filter(sv=>sv!==eq.servicio);
+      if(antiguo) antiguo.serviciosAsignados = serviciosDeResponsable(antiguo).filter(sv=>servicioClave(sv)!==servicioClave(eq.servicio));
       if(nuevoResp){
         const actuales = serviciosDeResponsable(nuevoResp);
-        if(!actuales.includes(eq.servicio)) nuevoResp.serviciosAsignados = [...actuales, eq.servicio];
+        if(!actuales.some(sv=>servicioClave(sv)===servicioClave(eq.servicio))) nuevoResp.serviciosAsignados = [...actuales, eq.servicio];
       }
     }
     s.alertas.forEach(a=>{ if(a.mantenimientoId===id) a.estado='atendida'; });
