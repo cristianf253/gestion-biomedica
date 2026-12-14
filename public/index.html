@@ -2102,6 +2102,11 @@ function regenerarPdfChecklist(s, m, eq){
    jsPDF directamente (no un documento para guardar en "Documentos adjuntos"): esta hoja de vida se
    genera al vuelo cada vez que se descarga el PDF completo, para que siempre refleje los datos
    actuales del equipo. */
+// Posiciones de columna (en mm, relativas al margen izquierdo) replicadas del ancho real de las
+// columnas A:S de FORMATO_DE_HOJA_DE_VIDA.xlsx (GRFT-TBI-PD01-FOHV01 v04), para que las casillas de
+// este PDF queden alineadas igual que en el Excel oficial del hospital.
+const HV_COLIDX = {A:0,B:1,C:2,D:3,E:4,F:5,G:6,H:7,I:8,J:9,K:10,L:11,M:12,N:13,O:14,P:15,Q:16,R:17,S:18};
+const HV_COLX = [0,10.9,27.61,39.23,47.08,57.97,72.65,78.03,86.46,94.3,105.06,117.55,124.38,128.74,139.79,141.09,152.86,163.76,174.08,178];
 function generarPdfHojaVida(eq){
   if(!window.jspdf || !window.jspdf.jsPDF) return null;
   try{
@@ -2110,18 +2115,23 @@ function generarPdfHojaVida(eq){
     const marginX = 16;
     const pageW = doc.internal.pageSize.getWidth();
     const pageH = doc.internal.pageSize.getHeight();
-    const maxY = pageH - 16;
+    const tableW = pageW - 2*marginX;
+    const maxY = pageH - 14;
     let y = 20;
+    const escala = tableW / HV_COLX[HV_COLX.length-1];
+    function cx(col){ return marginX + HV_COLX[HV_COLIDX[col]]*escala; }
+    function span(a,b){ return [cx(a), marginX + HV_COLX[HV_COLIDX[b]+1]*escala]; }
 
     // Membrete oficial del hospital (logo + título del formato + código/versión), en una caja con
-    // bordes de 3 columnas, igual al encabezado que se ve en pantalla e impreso (ver .hv-letterhead).
-    // Solo se dibuja en la primera página, como en el documento físico original.
+    // bordes de 3 columnas — mismas proporciones que las columnas A:D (logo), E:O (título) y P:S
+    // (código/versión) del Excel oficial. Solo se dibuja en la primera página, como en el original.
     function dibujarMembreteHojaVida(){
       const lhX = marginX, lhY = 12, lhH = 30;
-      const lhW = pageW - 2*marginX;
-      const lhLogoW = lhW*0.34, lhCenterW = lhW*0.44, lhRightW = lhW - lhLogoW - lhCenterW;
+      const [ , logoFin ] = span('A','D');
+      const [ , centroFin ] = span('E','O');
+      const lhLogoW = logoFin - lhX, lhCenterW = centroFin - logoFin, lhRightW = (marginX+tableW) - centroFin;
       doc.setDrawColor(0); doc.setLineWidth(0.3);
-      doc.rect(lhX, lhY, lhW, lhH);
+      doc.rect(lhX, lhY, tableW, lhH);
       doc.line(lhX+lhLogoW, lhY, lhX+lhLogoW, lhY+lhH);
       doc.line(lhX+lhLogoW+lhCenterW, lhY, lhX+lhLogoW+lhCenterW, lhY+lhH);
       try{
@@ -2134,152 +2144,263 @@ function generarPdfHojaVida(eq){
       const centerX = lhX + lhLogoW + lhCenterW/2;
       doc.setFont('helvetica','bold'); doc.setFontSize(9.5); doc.setTextColor(0);
       doc.text(DOC_HV_PROCEDIMIENTO, centerX, lhY+9, { align:'center' });
-      doc.setFontSize(10);
+      doc.setFontSize(12.5);
       const tituloLines = doc.splitTextToSize(DOC_HV_TITULO, lhCenterW-8);
-      doc.text(tituloLines, centerX, lhY+16, { align:'center' });
+      doc.text(tituloLines, centerX, lhY+18, { align:'center' });
       const rightX = lhX + lhLogoW + lhCenterW + lhRightW/2;
+      doc.line(rightX-lhRightW/2, lhY+lhH/2, rightX+lhRightW/2, lhY+lhH/2);
       doc.setFontSize(9);
-      doc.text(DOC_HV_CODIGO, rightX, lhY+13, { align:'center' });
-      doc.text(DOC_HV_VERSION, rightX, lhY+19, { align:'center' });
+      doc.text(DOC_HV_CODIGO, rightX, lhY+lhH/4+1.5, { align:'center' });
+      doc.text(DOC_HV_VERSION, rightX, lhY+lhH*3/4+1.5, { align:'center' });
       doc.setTextColor(20);
       return lhY + lhH;
     }
 
     function checkPageBreak(extra){ if(y + (extra||0) > maxY){ doc.addPage(); y = 20; } }
-    function h2(text){
-      checkPageBreak(11);
-      doc.setFillColor(240,239,235);
-      doc.rect(marginX-3, y-5, pageW-2*(marginX-3), 7.5, 'F');
-      doc.setFont('helvetica','bold'); doc.setFontSize(10.5); doc.setTextColor(60);
-      doc.text(text.toUpperCase(), marginX, y);
-      y += 10;
+    // Barra gris de título de sección (ej. "DESCRIPCIÓN DEL EQUIPO"), igual a las celdas con relleno
+    // gris 808080 del Excel. Si no hay espacio ni siquiera para el título más una primera fila de
+    // contenido, se salta de página ANTES de dibujar la barra, para que el título de la sección
+    // nunca quede huérfano al final de una página con su contenido en la siguiente.
+    function barra(texto, h, minSiguiente){
+      h = h || 5.6;
+      checkPageBreak(h + (minSiguiente!=null?minSiguiente:10));
+      doc.setFillColor(128,128,128);
+      doc.rect(marginX, y, tableW, h, 'F');
+      doc.setDrawColor(0); doc.setLineWidth(0.2);
+      doc.rect(marginX, y, tableW, h);
+      doc.setFont('helvetica','bold'); doc.setFontSize(9.5); doc.setTextColor(255,255,255);
+      doc.text(texto.toUpperCase(), marginX+tableW/2, y+h/2+1.1, { align:'center' });
+      doc.setTextColor(0);
+      y += h;
     }
-    // Reparte pares [etiqueta, valor] en una cuadrícula de "cols" columnas, calculando la altura de
-    // cada fila según el campo que más se envuelva (igual que hvField en la pantalla), y respetando
-    // saltos de página entre filas.
-    function grid(fields, cols){
-      const colW = (pageW - 2*marginX) / cols;
-      for(let i=0;i<fields.length;i+=cols){
-        const fila = fields.slice(i, i+cols);
-        let maxLineas = 1;
-        const medidas = fila.map(([label, value])=>{
-          const esVacio = value===null || value===undefined || value==='';
-          const texto = esVacio ? '— No registra —' : String(value);
-          const lines = doc.splitTextToSize(texto, colW - 5);
-          maxLineas = Math.max(maxLineas, lines.length);
-          return { label, lines, esVacio };
-        });
-        const altoFila = 4.3 + maxLineas*4.1 + 3.2;
-        checkPageBreak(altoFila);
-        fila.forEach((_, idx)=>{
-          const { label, lines, esVacio } = medidas[idx];
-          const x = marginX + idx*colW;
-          doc.setFont('helvetica','bold'); doc.setFontSize(7.3); doc.setTextColor(140);
-          doc.text(String(label).toUpperCase(), x, y);
-          doc.setFont('helvetica','normal'); doc.setFontSize(9.3);
-          doc.setTextColor(esVacio?150:25);
-          doc.text(lines, x, y+4.3);
-        });
-        y += altoFila;
-      }
+    // Dibuja una fila de campos "etiqueta + casilla con borde" (uno o varios grupos por fila), igual
+    // al patrón del Excel: la etiqueta en negrita a la izquierda, el valor centrado dentro de una
+    // casilla con borde fino. Tanto la etiqueta como el valor se envuelven si no caben en el ancho
+    // disponible (evita que una etiqueta larga en una columna angosta se monte sobre la casilla de
+    // al lado), y la altura de la fila se calcula según el campo que más líneas necesite.
+    function filaCampos(campos, minH){
+      minH = minH || 5.4;
+      let maxLineas = 1;
+      const prep = campos.map(c=>{
+        const out = Object.assign({}, c);
+        if(c.label!=null){
+          doc.setFont('helvetica','bold'); doc.setFontSize(c.labelSize||7.6);
+          const wL = Math.max(8, c.xB - c.xA - 2);
+          out.labelLineas = doc.splitTextToSize(String(c.label), wL);
+          maxLineas = Math.max(maxLineas, out.labelLineas.length);
+        }
+        if(c.boxXA!=null){
+          const val = (c.value===null||c.value===undefined||c.value==='') ? '' : String(c.value);
+          doc.setFont('helvetica','normal'); doc.setFontSize(c.valueSize||8.4);
+          const wV = Math.max(8, c.boxXB - c.boxXA - 2.5);
+          out.lineas = val ? doc.splitTextToSize(val, wV) : [''];
+          maxLineas = Math.max(maxLineas, out.lineas.length);
+        }
+        return out;
+      });
+      const h = Math.max(minH, 2.8*maxLineas + 2.6);
+      checkPageBreak(h);
+      prep.forEach(c=>{
+        if(c.label!=null){
+          doc.setFont('helvetica','bold'); doc.setFontSize(c.labelSize||7.6); doc.setTextColor(15);
+          const totalHL = c.labelLineas.length*2.8;
+          const startYL = y + (h-totalHL)/2 + 2.2;
+          if(c.labelAlign==='left') doc.text(c.labelLineas, c.xA+1.2, startYL);
+          else doc.text(c.labelLineas, (c.xA+c.xB)/2, startYL, { align:'center' });
+        }
+        if(c.boxXA!=null){
+          doc.setDrawColor(0); doc.setLineWidth(0.2);
+          doc.rect(c.boxXA, y, c.boxXB-c.boxXA, h);
+          doc.setFont('helvetica','normal'); doc.setFontSize(c.valueSize||8.4); doc.setTextColor(25);
+          const bcx = (c.boxXA+c.boxXB)/2;
+          const totalH = c.lineas.length*2.8;
+          const startY = y + (h-totalH)/2 + 2.2;
+          doc.text(c.lineas, bcx, startY, { align:'center' });
+        }
+      });
+      y += h;
+      doc.setTextColor(0);
     }
-    function parrafo(texto){
-      const lines = doc.splitTextToSize(texto, pageW - 2*marginX);
-      checkPageBreak(lines.length*4.6);
-      doc.setFont('helvetica','normal'); doc.setFontSize(9.4); doc.setTextColor(25);
-      doc.text(lines, marginX, y);
-      y += lines.length*4.6 + 4;
-    }
-    function vacio(texto){
-      checkPageBreak(8);
-      doc.setFont('helvetica','italic'); doc.setFontSize(9); doc.setTextColor(140);
-      doc.text(texto, marginX, y);
-      y += 8;
+    // Dos campos [etiqueta,valor] a la izquierda y dos a la derecha (patrón más común del formato:
+    // "Descripción del equipo", "Datos del proveedor y/o fabricante").
+    function filaDoble(lL, lV, rL, rV, spansIzq, spansDer, labelSize){
+      const [a1,a2] = spansIzq[0], [b1,b2] = spansIzq[1], [c1,c2] = spansDer[0], [d1,d2] = spansDer[1];
+      filaCampos([
+        { xA:a1, xB:a2, label:lL, labelAlign:'left', labelSize },
+        { boxXA:b1, boxXB:b2, value:lV },
+        { xA:c1, xB:c2, label:rL, labelAlign:'left', labelSize },
+        { boxXA:d1, boxXB:d2, value:rV },
+      ]);
     }
 
-    y = dibujarMembreteHojaVida() + 8;
-    doc.setFont('helvetica','normal'); doc.setFontSize(10); doc.setTextColor(100);
-    doc.text(`${eq.nombre}${eq.marca?' · '+eq.marca:''}${eq.modelo?' '+eq.modelo:''}`, marginX, y);
-    y += 7;
+    y = dibujarMembreteHojaVida() + 4;
 
-    const fueraDeGarantiaHv = equipoFueraDeGarantia(eq);
-    const contratoMantHv = eq.contratoMantenimientoId ? byId(state.contratos, eq.contratoMantenimientoId) : null;
     const accesorios = eq.accesorios || [];
     const prov = eq.proveedor || {};
     const fab = eq.fabricante || {};
-    const historialHv = state.mantenimientos.filter(m=>m.equipoId===eq.id);
-    const valorPreventivoTotalHv = historialHv.filter(m=>m.tipo==='preventivo').reduce((a,m)=>a+(m.costo||0),0);
-    const usr = usuarioActual();
 
-    h2('Descripción del equipo');
-    grid([
-      ['Servicio', eq.servicio], ['Código ECRI', eq.codigoEcri],
-      ['Nombre', eq.nombre], ['N° Activo fijo', eq.codigo],
-      ['Marca', eq.marca], ['N° de importación', eq.numeroImportacion],
-      ['Modelo', eq.modelo], ['N° Registro INVIMA', eq.registroSanitario || (eq.registroInvima?REGISTRO_INVIMA_OPTIONS[eq.registroInvima]:'')],
-      ['Serie', eq.serie], ['Clasificación de riesgo', RIESGOS[eq.riesgo]||eq.riesgo],
-      ['Tecnología predominante', eq.tecnologiaPredominante], ['Clasificación biomédica', eq.clasificacionBiomedica],
-    ], 2);
+    // ---- Descripción del equipo ----
+    barra('Descripción del equipo');
+    const spD_AC = span('A','C'), spD_DI = span('D','I'), spD_KO = span('K','O'), spD_PS = span('P','S');
+    [
+      ['SERVICIO', eq.servicio, 'CÓDIGO ECRI (1)', eq.codigoEcri],
+      ['NOMBRE', eq.nombre, 'N° ACTIVO FIJO', eq.codigo],
+      ['MARCA', eq.marca, 'N° DE IMPORTACION', eq.numeroImportacion],
+      ['MODELO', eq.modelo, 'N° REGISTRO INVIMA (2)', eq.registroSanitario || (eq.registroInvima?REGISTRO_INVIMA_OPTIONS[eq.registroInvima]:'')],
+      ['SERIE', eq.serie, 'CLASIFICACIÓN DE RIESGO (4)', eq.riesgo],
+    ].forEach(([lL,lV,rL,rV])=>filaDoble(lL,lV,rL,rV,[spD_AC,spD_DI],[spD_KO,spD_PS]));
+    filaDoble('TECNOLOGÍA PREDOMINANTE', eq.tecnologiaPredominante, 'CLASIFICACIÓN BIOMEDICA (3)', eq.clasificacionBiomedica,
+      [span('A','E'), span('F','I')], [spD_KO, spD_PS]);
 
-    h2('Registro histórico');
-    const registroHistoricoHv = [
-      ['Fecha de adquisición', fmtDate(eq.fechaAdquisicion)], ['Factura / Contrato', eq.facturaContrato],
-      ['Garantía', eq.garantiaTiempo ? eq.garantiaTiempo + (eq.garantiaFechaExpiracion?' (vence '+fmtDate(eq.garantiaFechaExpiracion)+')':'') : ''],
-      ['Fecha de instalación', fmtDate(eq.fechaInstalacion)], ['Forma de adquisición', eq.formaAdquisicion],
-      ['Costo', eq.costo!=null ? fmtMoney(eq.costo) : ''],
-    ];
-    if(usr && ['administrador','coordinador_biomedico','biomedico_administrativo'].includes(usr.rol)){
-      registroHistoricoHv.push(['Valor total del mantenimiento preventivo', fmtMoney(valorPreventivoTotalHv)]);
+    // ---- Registro histórico ----
+    barra('Registro histórico');
+    {
+      const spAC=span('A','C'), spDF=span('D','F'), spGK=span('G','K'), spLN=span('L','N'), spOP=span('O','P'), spQS=span('Q','S');
+      const rowHist = (lL,lV,mL,mV,rL,rV)=>filaCampos([
+        { xA:spAC[0], xB:spAC[1], label:lL, labelAlign:'left' },
+        { boxXA:spDF[0], boxXB:spDF[1], value:lV },
+        { xA:spGK[0], xB:spGK[1], label:mL, labelAlign:'left' },
+        { boxXA:spLN[0], boxXB:spLN[1], value:mV },
+        { xA:spOP[0], xB:spOP[1], label:rL, labelAlign:'left', labelSize:7.2 },
+        { boxXA:spQS[0], boxXB:spQS[1], value:rV },
+      ]);
+      const garantiaVal = eq.garantiaFechaExpiracion ? fmtDate(eq.garantiaFechaExpiracion) : (eq.garantiaTiempo||'');
+      rowHist('FECHA DE ADQUISICIÓN', fmtDate(eq.fechaAdquisicion), 'FACTURA / CONTRATO', eq.facturaContrato, 'GARANTIA', garantiaVal);
+      rowHist('FECHA DE INSTALACIÓN', fmtDate(eq.fechaInstalacion), 'FORMA DE ADQUISICIÓN', eq.formaAdquisicion, 'COSTO (5)', eq.costo!=null?fmtMoney(eq.costo):'');
     }
-    registroHistoricoHv.push(['Contrato de mantenimiento', contratoMantHv ? `${contratoMantHv.nombre} (${tipoContratoLabel(contratoMantHv.tipo)})` : '']);
-    registroHistoricoHv.push(['Valor unitario de mantenimiento preventivo', !fueraDeGarantiaHv ? 'No aplica — equipo dentro de garantía' : ((contratoMantHv && contratoMantHv.tipo==='mantenimiento') ? (eq.valorUnitarioMantPreventivo!=null?fmtMoney(eq.valorUnitarioMantPreventivo):'') : `No aplica — ${contratoMantHv?tipoContratoLabel(contratoMantHv.tipo).toLowerCase():'sin contrato de mantenimiento asignado'}`)]);
-    grid(registroHistoricoHv, 3);
 
-    h2('Registro técnico');
-    grid([
-      ['Fuente de alimentación', eq.fuenteAlimentacion], ['Frecuencia (Hz)', eq.frecuenciaHz], ['Capacidad', eq.capacidad],
-      ['Voltaje máx (VAC)', eq.voltajeMax], ['Corriente máx', eq.corrienteMax], ['Temperatura (°C)', eq.temperatura],
-      ['Voltaje mín (VAC)', eq.voltajeMin], ['Corriente mín', eq.corrienteMin], ['Velocidad', eq.velocidad],
-      ['Presión', eq.presion], ['Potencia', eq.potencia], ['Humedad (%)', eq.humedad],
-      ['Peso (Kg)', eq.pesoKg], ['Dimensiones (CM)', eq.dimensionesCm], ['Manual', eq.manual],
-    ], 3);
+    // ---- Registro técnico ----
+    barra('Registro técnico');
+    {
+      const spAD=span('A','D'), spEG=span('E','G'), spHJ=span('H','J'), spKL=span('K','L'), spOQ=span('O','Q'), spRS=span('R','S');
+      filaCampos([
+        { xA:spAD[0], xB:spAD[1], label:'FUENTE DE ALIMENTACIÓN', labelAlign:'left', labelSize:7.0 },
+        { boxXA:spEG[0], boxXB:spEG[1], value:eq.fuenteAlimentacion },
+        { xA:spHJ[0], xB:spHJ[1], label:'FRECUENCIA', labelAlign:'left' },
+        { boxXA:spKL[0], boxXB:spKL[1], value:eq.frecuenciaHz },
+        { xA:spOQ[0], xB:spOQ[1], label:'CAPACIDAD', labelAlign:'left' },
+        { boxXA:spRS[0], boxXB:spRS[1], value:eq.capacidad },
+      ]);
+      const spAC2=span('A','C'), spD=span('D','D'), spGJ=span('G','J'), spK=span('K','K'), spR=span('R','R');
+      const filaVC = (lab, val, labM, valM, labR, valR) => filaCampos([
+        { xA:spAC2[0], xB:spAC2[1], label:lab, labelAlign:'left' },
+        { boxXA:spD[0], boxXB:spD[1], value:val },
+        { xA:spGJ[0], xB:spGJ[1], label:labM, labelAlign:'left' },
+        { boxXA:spK[0], boxXB:spK[1], value:valM },
+        { xA:spOQ[0], xB:spOQ[1], label:labR, labelAlign:'left' },
+        { boxXA:spR[0], boxXB:spR[1], value:valR },
+      ]);
+      filaVC('VOLTAJE MAX', eq.voltajeMax, 'CORRIENTE MAX', eq.corrienteMax, 'TEMPERATURA (°C)', eq.temperatura);
+      filaVC('VOLTAJE MIN', eq.voltajeMin, 'CORRIENTE MIN', eq.corrienteMin, 'VELOCIDAD', eq.velocidad);
+      filaCampos([
+        { xA:spAC2[0], xB:spAC2[1], label:'PRESIÓN', labelAlign:'left' },
+        { boxXA:spD[0], boxXB:spD[1], value:eq.presion },
+        { xA:spGJ[0], xB:spGJ[1], label:'POTENCIA', labelAlign:'left' },
+        { boxXA:spK[0], boxXB:spK[1], value:eq.potencia },
+        { xA:spOQ[0], xB:spOQ[1], label:'HUMEDAD (%)', labelAlign:'left' },
+        { boxXA:spR[0], boxXB:spR[1], value:eq.humedad },
+      ]);
+      const spFH=span('F','H'), spIL=span('I','L');
+      filaCampos([
+        { xA:spAC2[0], xB:spAC2[1], label:'PESO', labelAlign:'left' },
+        { boxXA:spD[0], boxXB:spD[1], value:eq.pesoKg },
+        { xA:spFH[0], xB:spFH[1], label:'DIMENSIONES', labelAlign:'left' },
+        { boxXA:spIL[0], boxXB:spIL[1], value:eq.dimensionesCm },
+        { xA:spOQ[0], xB:spOQ[1], label:'MANUAL', labelAlign:'left' },
+        { boxXA:spRS[0], boxXB:spRS[1], value:eq.manual },
+      ]);
+    }
 
-    h2('Accesorios');
-    if(accesorios.length===0){ vacio('Sin accesorios registrados.'); }
-    else{
-      const colXs = [marginX, marginX+50, marginX+85, marginX+118, marginX+150];
-      checkPageBreak(5 + accesorios.length*5.5);
-      doc.setFont('helvetica','bold'); doc.setFontSize(8); doc.setTextColor(100);
-      ['Nombre','Marca','Modelo','Serie','Costo'].forEach((h,i)=>doc.text(h, colXs[i], y));
-      y += 5;
-      doc.setFont('helvetica','normal'); doc.setFontSize(8.6); doc.setTextColor(25);
-      accesorios.forEach(a=>{
-        checkPageBreak(5.5);
-        doc.text(a.nombre||'—', colXs[0], y);
-        doc.text(a.marca||'—', colXs[1], y);
-        doc.text(a.modelo||'—', colXs[2], y);
-        doc.text(a.serie||'—', colXs[3], y);
-        doc.text(a.costo!=null?fmtMoney(a.costo):'—', colXs[4], y);
-        y += 5.5;
+    // ---- Accesorios ----
+    barra('Accesorios', null, 5.6 + 4*5.3);
+    {
+      const cols = [span('A','D'), span('E','I'), span('J','M'), span('N','Q'), span('R','S')];
+      const headerH = 5.6;
+      checkPageBreak(headerH);
+      doc.setFillColor(128,128,128); doc.rect(marginX, y, tableW, headerH, 'F');
+      doc.setDrawColor(0); doc.setLineWidth(0.2); doc.rect(marginX, y, tableW, headerH);
+      doc.setFont('helvetica','bold'); doc.setFontSize(8); doc.setTextColor(255,255,255);
+      ['NOMBRE','MARCA','MODELO','SERIE','COSTO'].forEach((h,i)=>{
+        doc.text(h, (cols[i][0]+cols[i][1])/2, y+headerH/2+1.0, { align:'center' });
       });
-      y += 3;
+      doc.setTextColor(0);
+      y += headerH;
+      for(let i=0;i<4;i++){
+        const a = accesorios[i] || {};
+        const rowH = 5.3;
+        checkPageBreak(rowH);
+        const valores = [a.nombre, a.marca, a.modelo, a.serie, a.costo!=null?fmtMoney(a.costo):''];
+        cols.forEach((c,ci)=>{
+          doc.setDrawColor(0); doc.setLineWidth(0.2);
+          doc.rect(c[0], y, c[1]-c[0], rowH);
+          doc.setFont('helvetica','normal'); doc.setFontSize(8); doc.setTextColor(25);
+          doc.text(String(valores[ci]||''), (c[0]+c[1])/2, y+rowH/2+1.0, { align:'center', maxWidth:c[1]-c[0]-2 });
+        });
+        y += rowH;
+      }
     }
 
-    h2('Datos del proveedor y/o fabricante');
-    grid([
-      ['Proveedor', prov.nombre], ['Fabricante', fab.nombre],
-      ['Dirección', prov.direccion], ['Dirección', fab.direccion],
-      ['Teléfono', prov.telefono], ['Teléfono', fab.telefono],
-      ['Ciudad/País', prov.ciudad], ['Ciudad/País', fab.ciudad],
-      ['Email y/o web', prov.email], ['Email y/o web', fab.email],
-    ], 2);
+    // ---- Datos del proveedor y/o fabricante ----
+    barra('Datos del proveedor y/o fabricante');
+    {
+      const spAC=span('A','C'), spDG=span('D','G'), spKM=span('K','M'), spNS=span('N','S');
+      [
+        ['PROVEEDOR', prov.nombre, 'FABRICANTE', fab.nombre],
+        ['DIRECCIÓN', prov.direccion, 'DIRECCIÓN', fab.direccion],
+        ['TELÉFONO', prov.telefono, 'TELÉFONO', fab.telefono],
+        ['CIUDAD/PAÍS', prov.ciudad, 'CIUDAD/PAÍS', fab.ciudad],
+        ['EMAIL Y/O WEB', prov.email, 'EMAIL Y/O WEB', fab.email],
+      ].forEach(([lL,lV,rL,rV])=>filaDoble(lL,lV,rL,rV,[spAC,spDG],[spKM,spNS]));
+    }
 
-    h2('Recomendaciones');
-    if(eq.recomendaciones) parrafo(eq.recomendaciones);
-    else vacio('Sin recomendaciones registradas.');
+    // ---- Recomendaciones ----
+    {
+      const texto = eq.recomendaciones || '';
+      doc.setFont('helvetica','normal'); doc.setFontSize(9);
+      const lineas = texto ? doc.splitTextToSize(texto, tableW-6) : [''];
+      const h = Math.max(16, lineas.length*4 + 5);
+      barra('Recomendaciones', null, h);
+      checkPageBreak(h);
+      doc.setDrawColor(0); doc.setLineWidth(0.2);
+      doc.rect(marginX, y, tableW, h);
+      doc.setFont('helvetica','normal'); doc.setFontSize(9); doc.setTextColor(25);
+      doc.text(lineas, marginX+3, y+5);
+      doc.setTextColor(0);
+      y += h + 4;
+    }
 
-    doc.setFont('helvetica','normal'); doc.setFontSize(7.6); doc.setTextColor(150);
-    doc.text(`Generado automáticamente el ${fmtDateTime(new Date().toISOString())} · Gestión Biomédica`, marginX, maxY + 8);
+    // ---- Pie: leyenda NR/NA y notas al pie, igual al Excel oficial ----
+    {
+      const notas = [
+        '(1) ECRI. Managing Service Contracts. 2n. Health Technology, 1989. Vol. III. Pág. 21. Organismo Internacional que identifica los equipos médicos según su prioridad de riesgo.',
+        '(2) Todos los dispositivos médicos que se importen y/o comercialicen a partir del primero de enero de 2009, deben tener registro sanitario y/o permiso de comercialización, según el caso, con el fin de garantizar la seguridad y calidad de estos productos. Comunicado Invima 013-09.',
+        '(3) Se basa en la resolución 5039 de 1994 mediante el cual el Ministerio de Salud definió, entre otros aspectos, la tecnología biomédica de acuerdo con su utilización.',
+        '(4) Decreto 4725 de 2005. Permite identificar los equipos de acuerdo con el nivel de riesgo implícito en la atención de los pacientes o el manejo de los mismos por parte de los operadores.',
+        '(5) Es el costo del equipo unitario, más el costo de sus componentes y accesorios. Si aplica.',
+      ];
+      doc.setFont('helvetica','normal'); doc.setFontSize(6.6);
+      const notasPrep = notas.map(n=>{
+        const lineas = doc.splitTextToSize(n, tableW);
+        return { lineas, h: lineas.length*2.7 + 0.8 };
+      });
+      const footerH = 7 + notasPrep.reduce((s,n)=>s+n.h, 0);
+      checkPageBreak(footerH);
+      doc.setDrawColor(0); doc.setLineWidth(0.2);
+      doc.line(marginX, y, marginX+tableW, y);
+      doc.setFont('helvetica','bold'); doc.setFontSize(8.6); doc.setTextColor(0);
+      doc.text('NR: NO REGISTRA    NA: NO APLICA', marginX+tableW/2, y+4.6, { align:'center' });
+      y += 7;
+      doc.setFont('helvetica','normal'); doc.setFontSize(6.6); doc.setTextColor(40);
+      notasPrep.forEach(({lineas,h})=>{
+        doc.text(lineas, marginX, y+2.2);
+        y += h;
+      });
+    }
+
+    doc.setFont('helvetica','normal'); doc.setFontSize(6.8); doc.setTextColor(150);
+    // Línea decorativa de trazabilidad: no forma parte del formato oficial, así que puede vivir en el
+    // margen inferior de la página sin forzar un salto de página solo por ella.
+    doc.text(`Generado automáticamente el ${fmtDateTime(new Date().toISOString())} · Gestión Biomédica`, marginX, Math.min(y+4, pageH-4));
 
     return doc;
   }catch(e){
